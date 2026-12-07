@@ -1,0 +1,6 @@
+node_modules/
+dist/
+coverage/
+/.yaml-test-suite/
+/benchmarks/.cache/
+*.wasm

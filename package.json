@@ -1,0 +1,46 @@
+{
+  "name": "wasm-yaml",
+  "version": "0.1.0",
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "imports": {
+    "#wasm": {
+      "workerd": "./dist/edge.js",
+      "edge-light": "./dist/edge.js",
+      "default": "./dist/inline.js"
+    }
+  },
+  "exports": {
+    "types": "./dist/index.d.ts",
+    "default": "./dist/index.js"
+  },
+  "scripts": {
+    "bench": "pnpm build && bun benchmarks/parse.ts",
+    "build": "wat2wasm src/parser.wat -o src/parser.wasm && wasm-opt -O3 --enable-simd --enable-bulk-memory src/parser.wasm -o src/parser.wasm && rslib build && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "test:setup": "node scripts/fetch-yaml-suite.ts",
+    "test": "pnpm build && rstest run",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check ."
+  },
+  "devDependencies": {
+    "@rslib/core": "catalog:",
+    "@rstest/core": "catalog:",
+    "@rstest/coverage-v8": "catalog:",
+    "@types/node": "catalog:",
+    "dax": "catalog:",
+    "oxfmt": "catalog:",
+    "oxlint": "catalog:",
+    "tsrs": "catalog:",
+    "typescript": "catalog:",
+    "wasm-opt": "catalog:",
+    "wat2wasm": "catalog:"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@12.26.0"
+}

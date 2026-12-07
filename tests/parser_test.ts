@@ -1,0 +1,299 @@
+import { record, sequence } from "./parsed-value.ts";
+import { expect, test } from "@rstest/core";
+import { YAML, YAMLParseError } from "wasm-yaml";
+
+test("document APIs separate stream selection from path edits", () => {
+  const yaml = new YAML();
+  const source =
+    "\uFEFF# 最初\r\nname: |-\r\n  ---\r\n...\r\n%YAML 1.1\r\n---\r\nflag: yes # keep\r\n";
+  expect(() => yaml.parseDocument(source)).toThrow(YAMLParseError);
+  expect(yaml.parseAllDocuments("# empty")).toStrictEqual([]);
+  expect(yaml.parseDocument("# empty").toString()).toBe("# empty");
+  const single = yaml.parseDocument("flag: yes", { version: "1.1" });
+  const docs = yaml.parseAllDocuments(new TextEncoder().encode(source));
+  yaml[Symbol.dispose]();
+  expect(single.getValue(["flag"])).toBe(true);
+  expect(docs.length).toBe(2);
+  expect(docs.map((doc) => doc.toString()).join("")).toBe(source);
+  expect(docs[0].getValue(["name"])).toBe("---");
+  expect(docs[1].getValue(["flag"])).toBe(true);
+  const range = docs[1].rangeAt(["flag"])!;
+  expect(
+    new TextDecoder().decode(new TextEncoder().encode(docs[1].toString()).subarray(...range)),
+  ).toBe("yes");
+  const updated = docs[1].set(["flag"], false);
+  expect(docs[0].toString() + updated.toString()).toBe(source.replace("flag: yes", "flag: false"));
+  expect(docs[1].getValue(["flag"])).toBe(false);
+  expect(updated.unset(["flag"]).getValue(["flag"])).toBe(undefined);
+  expect(() => yaml.parseAllDocuments("a")).toThrow(TypeError);
+});
+
+test("sequence lookups can change direction across arrays, documents and edited snapshots", () => {
+  using yaml = new YAML();
+  const [p, second] = yaml.parseAllDocuments(
+    "左: &seq [零, 一, 二]\n右: [三, 四]\n同: *seq\n---\n左: [五]\n",
+  );
+  expect(p.getValue(["左", 2])).toBe("二");
+  expect(p.getValue(["右", 1])).toBe("四");
+  expect(p.getValue(["同", 0])).toBe("零");
+  expect(p.getValue(["左", 999999])).toBe(undefined);
+  expect(second.getValue(["左", 0])).toBe("五");
+  expect(second.getValue(["左", 1])).toBe(undefined);
+  expect(p.rangeAt(["左", 0])).toStrictEqual([11, 14]);
+  const edited = p.unset(["左", 0]).set(["左", 2], "新");
+  expect(edited.getValue(["左"])).toStrictEqual(["一", "二", "新"]);
+  expect(edited.getValue(["同", 2])).toBe("新");
+  expect(p.getValue(["左", 0])).toBe("一");
+});
+
+test("get reads typed values from the selected document without consuming events", () => {
+  using yaml = new YAML();
+  const docs = yaml.parseAllDocuments(
+    'server: &s {ports: [0x50, "80", null]}\ncopy: *s\n---\nserver: false',
+  );
+  const [parser, second] = docs;
+  expect(parser.getValue(["server", "ports", 0])).toBe(80);
+  expect(parser.getValue(["copy", "ports", 1])).toBe("80");
+  expect(parser.getValue(["server", "ports", 2])).toBe(null);
+  for (const path of [["server", "ports", 3], ["server", "ports", "length"], ["toString"]]) {
+    expect(parser.getValue(path)).toBe(undefined);
+  }
+  expect(second.getValue([])).toStrictEqual({ server: false });
+  expect(docs[2]).toBe(undefined);
+  expect(parser.events().next().value?.type).toBe("stream-start");
+  expect(parser.set(["server", "ports", 0], 90).getValue(["copy", "ports", 0])).toBe(90);
+  expect(parser.getValue(["server", "ports", 0])).toBe(90);
+});
+
+test("get honors document versions and declared tag handles", () => {
+  using yaml = new YAML();
+  const parser = yaml.parseDocument(
+    "%YAML 1.1\n%TAG !t! tag:yaml.org,2002:\n---\na: yes\nb: !t!str 80\n",
+  );
+  expect(parser.getValue(["a"])).toBe(true);
+  expect(parser.getValue(["b"])).toBe("80");
+});
+
+test("get skips unrelated values, including inside merge sources and tagged collections", () => {
+  using yaml = new YAML({ version: "1.1" });
+  const parser = yaml.parseDocument(
+    "base: &base {port: 80, invalid: !!int x}\nserver: {<<: *base}\n" +
+      "override: {<<: *base, port: 90}\nlist: [!!int x, 12]\n" +
+      "ordered: !!omap [{a: !!int x}, {b: 2}]\npairs: !!pairs [{a: !!int x}, {b: 3}]",
+  );
+  expect(parser.getValue(["server", "port"])).toBe(80);
+  expect(parser.getValue(["override", "port"])).toBe(90);
+  expect(parser.getValue(["list", 1])).toBe(12);
+  expect(parser.getValue(["ordered", "b"])).toBe(2);
+  expect(parser.getValue(["pairs", 1, "b"])).toBe(3);
+  expect(parser.getValue(["missing"])).toBe(undefined);
+  expect(() => parser.getValue(["base"])).toThrow(YAMLParseError);
+  expect(() => parser.getValue([])).toThrow(YAMLParseError);
+});
+
+test("get resolves external anchors, including cycles and enclosing scalar tags", () => {
+  using yaml = new YAML();
+  const parser = yaml.parseDocument("number: !!str &n 80\nroot: &root {items: [*root, *n]}");
+  const items = sequence(parser.getValue(["root", "items"]));
+  expect(record(items[0]).items).toBe(items);
+  expect(items[1]).toBe("80");
+});
+
+test("parsers from one YAML instance keep their records across reuse and disposal", () => {
+  const yaml = new YAML({ version: "1.1" });
+  const input = new TextEncoder().encode("name: first # keep\n");
+  const first = yaml.parseDocument(input);
+  input.fill(0);
+  expect(first.events().next().value?.type).toBe("stream-start");
+  const edited = first.set(["name"], "new");
+  const other = yaml.parseDocument("name: second", { version: "1.2" });
+  yaml.parse("large: " + "x".repeat(200000));
+  yaml[Symbol.dispose]();
+  expect(() => yaml.parseDocument("")).toThrow(TypeError);
+  expect(first.events().find((e) => e.type === "document-start")?.version).toBe("1.1");
+  expect(other.events().find((e) => e.type === "document-start")?.version).toBe("1.2");
+  expect(first.rangeAt(["name"])).toStrictEqual([6, 9]);
+  expect(first.comments).toStrictEqual([[10, 16]]);
+  expect(first.toString()).toBe("name: new # keep\n");
+  expect(edited.rangeAt(["name"])).toStrictEqual([6, 9]);
+  expect(other.set(["name"], "third").toString()).toBe("name: third");
+});
+
+test("rangeAt selects source bytes by scalar key and sequence index independently of iteration", () => {
+  using yaml = new YAML();
+  const bytes = new TextEncoder().encode(
+    '名前: 値\r\nservers:\r\n  - {"p\\u006frt": "80", ports: [80, 81]} # local\r\n---\r\nport: 90\r\n',
+  );
+  const docs = yaml.parseAllDocuments(bytes);
+  const parser = docs[0];
+  function slice(path: (string | number)[], documentIndex = 0) {
+    const doc = docs[documentIndex];
+    const range = doc?.rangeAt(path);
+    return (
+      range && new TextDecoder().decode(new TextEncoder().encode(doc.toString()).subarray(...range))
+    );
+  }
+  expect(slice(["servers", 0, "port"])).toBe('"80"');
+  expect(slice(["servers", 0, "ports"])).toBe("[80, 81]");
+  expect(slice(["servers", 0, "ports", 1])).toBe("81");
+  expect(slice(["名前"])).toBe("値");
+  expect(slice(["port"], 1)).toBe("90");
+  expect(slice([], 1)?.trimEnd()).toBe("port: 90");
+  expect(slice([], 2)).toBe(undefined);
+  expect(slice(["servers", "0"])).toBe(undefined);
+  expect(slice(["servers", -1])).toBe(undefined);
+  expect(slice(["servers", 1])).toBe(undefined);
+  expect(slice(["servers", 0, "missing"])).toBe(undefined);
+  expect(parser.events().next().value?.type).toBe("stream-start");
+});
+
+test("rangeAt selects the alias spelling without traversing its target", () => {
+  using yaml = new YAML();
+  const source = "base: &base {port: 80}\nserver: *base\n";
+  const parser = yaml.parseDocument(source);
+  const range = parser.rangeAt(["server"])!;
+  expect(range).toBeTruthy();
+  expect(source.slice(...range)).toBe("*base");
+  expect(parser.rangeAt(["server", "port"])).toBe(undefined);
+});
+
+test("parser helpers share one cursor and own the scanned input", () => {
+  using yaml = new YAML();
+  const input = new TextEncoder().encode("port: 8080");
+  using parser = yaml.parseEvents(input);
+  input.fill(0);
+  expect(parser[Symbol.iterator]()).toBe(parser);
+  expect(parser.next().value?.type).toBe("stream-start");
+  expect(
+    parser
+      .filter((event) => event.type === "scalar")
+      .map((event) => event.value)
+      .toArray(),
+  ).toStrictEqual(["port", "8080"]);
+  expect(parser.next().done).toBe(true);
+});
+
+test("breaking or disposing closes only that iterator", () => {
+  using yaml = new YAML();
+  const a = yaml.parseEvents("a");
+  const b = yaml.parseEvents("b");
+  for (const event of a) {
+    expect(event.type).toBe("stream-start");
+    break;
+  }
+  expect(a.next().done).toBe(true);
+  expect(b.next().done).toBe(false);
+  b[Symbol.dispose]();
+  expect(b.next().done).toBe(true);
+  expect(() => yaml.parseDocument(Uint8Array.of(255))).toThrow(YAMLParseError);
+});
+
+test("source ranges compose a local edit without re-emitting the YAML stream", () => {
+  using yaml = new YAML();
+  const source =
+    "# 日本語\r\n---\r\nserver: {port: &p !!int 80, copy: *p} # keep\r\n...\r\n---\r\nport: 80\r\n";
+  const encode = new TextEncoder();
+  const bytes = encode.encode(source);
+  const decode = (a: number, b: number) => new TextDecoder().decode(bytes.subarray(a, b));
+  const parser = yaml.parseAllDocuments(bytes)[0];
+  expect(parser.comments.map(([a, b]) => decode(a, b))).toStrictEqual(["# 日本語", "# keep"]);
+  const events = yaml.parseEvents(bytes).toArray();
+  const docs = events.filter((e) => e.type === "document-start");
+  expect(docs.length).toBe(2);
+  expect(docs.map((e) => decode(...e.range)).join("")).toBe(source);
+  const scalar = events.find((e) => e.type === "scalar" && e.anchor === "p");
+  if (scalar?.type !== "scalar") throw new Error("Expected anchored scalar");
+  const [start, end] = scalar.range;
+  expect(decode(start, end)).toBe("80");
+  expect(decode(0, start) + "8080" + decode(end, bytes.length)).toBe(
+    source.replace("!!int 80,", "!!int 8080,"),
+  );
+  const alias = events.find((e) => e.type === "alias");
+  expect(decode(...alias!.range)).toBe("*p");
+  const opening = events.find((e) => e.type === "mapping-start" && e.flow);
+  const closing = events.find((e) => e.type === "mapping-end");
+  if (opening?.type !== "mapping-start" || closing?.type !== "mapping-end")
+    throw new Error("Expected mapping boundaries");
+  expect(decode(opening.start, closing.end)).toBe("{port: &p !!int 80, copy: *p}");
+});
+
+test("comments and directives are available without an editable document", () => {
+  using yaml = new YAML();
+  const empty = yaml.parseDocument("# only\n");
+  expect(empty.comments).toStrictEqual([[0, 6]]);
+  expect(
+    empty
+      .events()
+      .map((e) => e.type)
+      .toArray(),
+  ).toStrictEqual(["stream-start", "stream-end"]);
+  const parser = yaml.parseDocument(
+    "%YAML 1.2\n%TAG !e! tag:example.org,2026:\n--- !e!item text\n",
+  );
+  const doc = parser.events().find((e) => e.type === "document-start");
+  expect(doc?.explicitVersion).toBe(true);
+  expect(doc?.tagDirectives.get("!e!")).toBe("tag:example.org,2026:");
+});
+
+test("document prefixes preserve BOMs in source ranges and exclude them from values", () => {
+  using yaml = new YAML();
+  for (const boundary of ["\n", "\n...\n"]) {
+    const first = "\ufeff--- 雪" + boundary;
+    const second = "\ufeff# prefix\n--- 猫\n";
+    const source = first + second;
+    expect(yaml.parseAll(source)).toStrictEqual(["雪", "猫"]);
+    const docs = yaml.parseAllDocuments(new TextEncoder().encode(source));
+    expect(docs.map((doc) => doc.toString())).toStrictEqual([first, second]);
+    expect(docs.map((doc) => doc.getValue([]))).toStrictEqual(["雪", "猫"]);
+  }
+  const trailing = "--- a\n...\n\ufeff# trailing prefix\n";
+  expect(yaml.parseDocument(trailing).toString()).toBe(trailing);
+  expect(yaml.parseAllDocuments(trailing)[0].toString()).toBe(trailing);
+  expect(yaml.parseAll("...\n\ufeff--- b")).toStrictEqual(["b"]);
+  for (const source of ["a: x\ufeffy", "a: |\n  x\ufeffy", "a: b\n\ufeffc: d"]) {
+    expect(() => yaml.parseAll(source)).toThrow(YAMLParseError);
+  }
+  expect(yaml.parse("['x\ufeffy', \"\ufeff\"]")).toStrictEqual(["x\ufeffy", "\ufeff"]);
+});
+
+test("document marker strings and embedded BOMs round-trip as scalar values", () => {
+  using yaml = new YAML();
+  for (const value of ["...", "... text", "...\ttext", "...abc", "x\ufeffy"]) {
+    expect(yaml.parse(yaml.stringify(value))).toBe(value);
+    expect(yaml.parse(yaml.stringify({ [value]: value }))).toStrictEqual({ [value]: value });
+  }
+});
+
+test("plain scalar indicators and reserved directives follow their grammar", () => {
+  using yaml = new YAML();
+  for (const source of [
+    ",abc",
+    "]abc",
+    "}abc",
+    "a: ,b",
+    "- ]x",
+    "[| a]",
+    "[> a]",
+    "%\n---\nx",
+    "% # missing name\n--- x",
+  ]) {
+    expect(() => yaml.parse(source)).toThrow(YAMLParseError);
+  }
+  expect(yaml.parse("%FUTURE flag\n--- x")).toBe("x");
+  expect(yaml.parse("[foo, {a: }, '|', '>']")).toStrictEqual(["foo", { a: null }, "|", ">"]);
+  expect(yaml.parse("a: x,y")).toStrictEqual({ a: "x,y" });
+});
+
+test("verbatim tags require a local tag name or a global URI", () => {
+  using yaml = new YAML();
+  for (const source of ["!<!> foo", "!<$:?> bar", "!<http://x/{a}> foo"]) {
+    expect(() => yaml.parse(source)).toThrow(YAMLParseError);
+    expect(() => yaml.parseEvents(source).toArray()).toThrow(YAMLParseError);
+  }
+  for (const tag of ["!bar", "tag:example.org,2026:bar", "https://example.org/tag"]) {
+    expect(yaml.parseEvents(`!<${tag}> x`).find((event) => event.type === "scalar")).toHaveProperty(
+      "tag",
+      tag,
+    );
+  }
+});

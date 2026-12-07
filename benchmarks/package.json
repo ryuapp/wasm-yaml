@@ -1,0 +1,12 @@
+{
+  "name": "wasm-yaml-benchmarks",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@types/bun": "catalog:",
+    "js-yaml": "catalog:",
+    "mitata": "catalog:",
+    "wasm-yaml": "workspace:*",
+    "yaml": "catalog:"
+  }
+}

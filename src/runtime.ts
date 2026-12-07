@@ -1,0 +1,1267 @@
+import type { ParseOptions, ScalarTag, Schema, StringifyOptions, YAMLVersion } from "./types.ts";
+import { getParserModule } from "#wasm";
+import { encodeBase64 } from "./base64.ts";
+import { scalarText } from "./scalar-text.ts";
+import { readTagDirectives, resolveLegacyTag, resolveTag, tagPrefix, tagUri } from "./tags.ts";
+import { defaultVersion, isLegacy, legacyType, versionCode, versionName } from "./versions.ts";
+import { stringify } from "./emitter.ts";
+import { streamEvents, YAMLDocument } from "./parser.ts";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const recordSize = 28;
+const singleLineString = 13;
+// Tag-wrapper byte 1, in the same order as $tag-names in parser.wat.
+const builtinNames = [
+  "",
+  "str",
+  "null",
+  "bool",
+  "int",
+  "float",
+  "binary",
+  "timestamp",
+  "merge",
+  "seq",
+  "omap",
+  "pairs",
+  "map",
+  "set",
+];
+const noCustomTags: readonly ScalarTag[] = Object.freeze([]);
+const maxMergeWork = 100_000;
+const maxKeyProjectionWork = 4_194_304;
+const maxGraphDepth = 256;
+
+interface ParserExports extends WebAssembly.Exports {
+  memory: WebAssembly.Memory;
+  records: WebAssembly.Global<"i32">;
+  tagDirectives: WebAssembly.Global<"i32">;
+  recordCount: WebAssembly.Global<"i32">;
+  arenaEnd: WebAssembly.Global<"i32">;
+  commentHead: WebAssembly.Global<"i32">;
+  version: WebAssembly.Global<"i32">;
+  reserve(size: number): void;
+  invalidCharacter(): number;
+  indexText(size: number): number;
+  position(): number;
+  parse(size: number, schema: number, version: number): number;
+  parseStream(size: number, schema: number, capture: number, version: number): number;
+}
+export class YAMLParseError extends SyntaxError {
+  readonly byteOffset: number;
+  readonly line: number;
+  readonly column: number;
+  constructor(message = "", bytes: ArrayLike<number> = [], offset = 0, version?: YAMLVersion) {
+    super(message);
+    this.name = "YAMLParseError";
+    this.byteOffset = offset;
+    this.line = 1;
+    let lineStart = 0;
+    for (let i = 0; i < offset; i++) {
+      if (bytes[i] === 13 || (bytes[i] === 10 && bytes[i - 1] !== 13)) this.line++;
+      if (bytes[i] === 10 || bytes[i] === 13) lineStart = i + 1;
+      if (isLegacy(version)) {
+        const length =
+          bytes[i] === 0xc2 && bytes[i + 1] === 0x85
+            ? 2
+            : bytes[i] === 0xe2 &&
+                bytes[i + 1] === 0x80 &&
+                (bytes[i + 2] === 0xa8 || bytes[i + 2] === 0xa9)
+              ? 3
+              : 0;
+        if (length && i + length <= offset) {
+          this.line++;
+          lineStart = i + length;
+          i += length - 1;
+        }
+      }
+    }
+    this.column = 1;
+    for (let i = lineStart; i < offset; i++) {
+      if ((bytes[i] & 0xc0) !== 0x80) this.column++;
+    }
+  }
+}
+
+export class YAMLWarning extends YAMLParseError {
+  constructor(message = "", bytes: ArrayLike<number> = [], offset = 0, version?: YAMLVersion) {
+    super(message, bytes, offset, version);
+    this.name = "YAMLWarning";
+  }
+}
+
+export function parseOptions(
+  options?: ParseOptions,
+  fallbackVersion: YAMLVersion = defaultVersion,
+) {
+  const schema = options?.schema ?? undefined;
+  const version = options?.version ?? fallbackVersion;
+  versionCode(version);
+  const maxAliasCount = options?.maxAliasCount === undefined ? 100 : options.maxAliasCount;
+  if (schema !== undefined && schema !== "core" && schema !== "json" && schema !== "failsafe") {
+    throw new TypeError("Unknown YAML schema");
+  }
+  const mappings = options?.mappings === undefined ? "object" : options.mappings;
+  if (mappings !== "object" && mappings !== "map") {
+    throw new TypeError('mappings must be "object" or "map"');
+  }
+  const integers = options?.integers === undefined ? "number" : options.integers;
+  if (integers !== "number" && integers !== "bigint") {
+    throw new TypeError('integers must be "number" or "bigint"');
+  }
+  if (!Number.isSafeInteger(maxAliasCount) || maxAliasCount < 0) {
+    throw new RangeError("maxAliasCount must be a non-negative safe integer");
+  }
+  const customTags = options?.customTags ?? noCustomTags;
+  if (
+    customTags !== noCustomTags &&
+    (!Array.isArray(customTags) ||
+      customTags.some(
+        (tag) =>
+          typeof tag?.tag !== "string" ||
+          typeof tag.resolve !== "function" ||
+          (tag.test !== undefined && !(tag.test instanceof RegExp)),
+      ))
+  ) {
+    throw new TypeError("customTags must contain scalar tag definitions");
+  }
+  if (options?.mapKey !== undefined && typeof options.mapKey !== "function") {
+    throw new TypeError("mapKey must be a function");
+  }
+  const tags: readonly ScalarTag[] = customTags.length ? customTags.slice() : noCustomTags;
+  return {
+    schema,
+    version,
+    maxAliasCount,
+    mappings,
+    uniqueKeys: options?.uniqueKeys !== false,
+    integers,
+    stringKeys: options?.stringKeys === true,
+    merge: options?.merge,
+    mapKey: options?.mapKey,
+    customTags: tags,
+  };
+}
+
+export function effectiveSchema(schema: Schema | undefined, version: YAMLVersion) {
+  return schema ?? (isLegacy(version) ? "legacy" : "core");
+}
+
+export function createParserInstance() {
+  return new WebAssembly.Instance(getParserModule()).exports as ParserExports;
+}
+
+// YAML 1.2.2 §5.2 orders UTF-32 signatures before the overlapping UTF-16 ones.
+function decodeWideInput(bytes: Uint8Array): string | undefined {
+  const [a, b, c, d] = bytes.subarray(0, 4);
+  const utf32BE = a === 0 && b === 0 && (c === 0 || (c === 0xfe && d === 0xff));
+  const utf32LE = c === 0 && d === 0 && (b === 0 || (a === 0xff && b === 0xfe));
+  if (utf32BE || utf32LE) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const chunks: string[] = [];
+    const points: number[] = [];
+    for (let i = 0; i < bytes.length; i += 4) {
+      if (i + 4 > bytes.length) throw new YAMLParseError("Truncated UTF-32", bytes, i);
+      const point = view.getUint32(i, utf32LE);
+      if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) {
+        throw new YAMLParseError("Malformed UTF-32", bytes, i);
+      }
+      points.push(point);
+      if (points.length === 4096) {
+        chunks.push(String.fromCodePoint(...points));
+        points.length = 0;
+      }
+    }
+    chunks.push(String.fromCodePoint(...points));
+    return chunks.join("");
+  }
+  const utf16BE = (a === 0 && b !== undefined) || (a === 0xfe && b === 0xff);
+  const utf16LE = b === 0 || (a === 0xff && b === 0xfe);
+  if (!utf16BE && !utf16LE) return undefined;
+  try {
+    return new TextDecoder(utf16BE ? "utf-16be" : "utf-16le", {
+      fatal: true,
+      ignoreBOM: true,
+    }).decode(bytes);
+  } catch {
+    throw new YAMLParseError("Malformed UTF-16");
+  }
+}
+
+function checkInputSize(size: number) {
+  if (size > 64 * 1024 * 1024) throw new RangeError("YAML input exceeds 64 MiB");
+}
+
+export function scanInput(
+  parser: ParserExports,
+  source: string | Uint8Array,
+  version: YAMLVersion,
+  schemaCode: number,
+  stream: boolean,
+  capture: boolean,
+) {
+  let input;
+  let sourceText: string | undefined;
+  if (source instanceof Uint8Array) {
+    checkInputSize(source.length);
+    source = decodeWideInput(source) ?? source;
+  }
+  if (typeof source === "string") {
+    if (!source.isWellFormed()) {
+      const offset = encoder.encode(source.slice(0, source.search(/[\ud800-\udfff]/u)));
+      throw new YAMLParseError("Invalid YAML source character", offset, offset.length, version);
+    }
+    sourceText = source;
+    input = encoder.encode(sourceText);
+  } else if (source instanceof Uint8Array) {
+    input = source;
+  } else {
+    throw new TypeError("Expected a string or Uint8Array");
+  }
+
+  checkInputSize(input.length);
+  parser.reserve(input.length);
+  const buffer = new Uint8Array(parser.memory.buffer, 0, input.length);
+  buffer.set(input);
+  if (sourceText === undefined) {
+    try {
+      sourceText = decoder.decode(buffer);
+    } catch {
+      throw new YAMLParseError("Malformed UTF-8", buffer, validUtf8PrefixLength(buffer));
+    }
+  }
+  const baseline = versionCode(version);
+  let root;
+  try {
+    root = stream
+      ? parser.parseStream(input.length, schemaCode, capture ? 1 : 0, baseline)
+      : parser.parse(input.length, schemaCode, baseline);
+  } catch (cause) {
+    if (!(cause instanceof WebAssembly.RuntimeError)) throw cause;
+    throw new YAMLParseError(
+      "Invalid or unsupported YAML",
+      input,
+      parser.position(),
+      versionName(parser.version.value),
+    );
+  }
+  const offsets = input.length === sourceText.length ? 0 : parser.indexText(input.length);
+  const bytes = new Uint8Array(parser.memory.buffer, 0, input.length);
+  const invalid = parser.invalidCharacter();
+  if (invalid < bytes.length)
+    throw new YAMLParseError("Invalid YAML source character", bytes, invalid, version);
+  return { root, bytes, sourceText, offsets };
+}
+
+export class YAML implements Disposable {
+  #parser: ParserExports | null = createParserInstance();
+  #currentInstance = () => this.#parser;
+  #version: YAMLVersion;
+
+  constructor(options?: Pick<ParseOptions, "version">) {
+    this.#version = options?.version ?? defaultVersion;
+    versionCode(this.#version);
+  }
+
+  #scan(source: string | Uint8Array, options: ParseOptions | undefined, stream: boolean) {
+    const parser = this.#parser;
+    if (!parser) throw new TypeError("YAML instance has been disposed");
+    const config = parseOptions(options, this.#version);
+    const schemaCode =
+      config.schema === "json"
+        ? 1
+        : config.schema === "failsafe"
+          ? 2
+          : config.schema === undefined
+            ? -1
+            : 0;
+    const { root, bytes, sourceText, offsets } = scanInput(
+      parser,
+      source,
+      config.version,
+      schemaCode,
+      stream,
+      false,
+    );
+    if (!stream) config.version = versionName(parser.version.value);
+    // Callbacks must not be able to overwrite records that are still being read.
+    if (config.customTags.length || config.mapKey) {
+      const buffer = copyScanBuffer(parser, bytes.length, offsets);
+      return {
+        root,
+        config,
+        bytes: new Uint8Array(buffer, 0, bytes.length),
+        offsets,
+        sourceText,
+        parser: {
+          memory: { buffer },
+          records: { value: parser.records.value },
+          tagDirectives: { value: parser.tagDirectives.value },
+        },
+      };
+    }
+    return { root, config, parser, bytes, sourceText, offsets };
+  }
+
+  parseEvents(source: string | Uint8Array, options?: Pick<ParseOptions, "version">) {
+    const version = options?.version ?? this.#version;
+    if (!this.#parser) throw new TypeError("YAML instance has been disposed");
+    const parser = this.#parser;
+    const { root, bytes, sourceText, offsets } = scanInput(parser, source, version, -1, true, true);
+    const buffer = copyScanBuffer(parser, bytes.length, offsets);
+    return streamEvents(
+      root,
+      recordReader(parser, buffer),
+      new Uint8Array(buffer, 0, bytes.length),
+      createTextReader(buffer, offsets, sourceText),
+    );
+  }
+
+  parseDocument(
+    source: string | Uint8Array,
+    options?: Pick<ParseOptions, "version">,
+  ): YAMLDocument {
+    if (!this.#parser) throw new TypeError("YAML instance has been disposed");
+    return new YAMLDocument(source, options?.version ?? this.#version, this.#currentInstance);
+  }
+
+  parseAllDocuments(
+    source: string | Uint8Array,
+    options?: Pick<ParseOptions, "version">,
+  ): YAMLDocument[] {
+    const parser = this.#parser;
+    if (!parser) throw new TypeError("YAML instance has been disposed");
+    const version = options?.version ?? this.#version;
+    const { root, bytes, sourceText } = scanInput(parser, source, version, -1, true, true);
+    const read = recordReader(parser);
+    const documents: YAMLDocument[] = [];
+    let start = 0;
+    for (let doc = read(root, 12); doc; doc = read(doc, 16)) {
+      const range = read(read(doc, 12), 16);
+      const end = read(range, 8);
+      const text =
+        start === 0 && end === bytes.length
+          ? sourceText
+          : decoder.decode(bytes.subarray(start, end));
+      documents.push(new YAMLDocument(text, version, this.#currentInstance, true));
+      start = end;
+    }
+    return documents;
+  }
+
+  parse(source: string | Uint8Array, options?: ParseOptions): unknown {
+    const { root, config, parser, bytes, sourceText, offsets } = this.#scan(source, options, false);
+    if (root === 0) return null;
+    return materialize(
+      recordReader(parser),
+      bytes,
+      createTextReader(bytes.buffer, offsets, sourceText),
+      root,
+      config,
+      parser.tagDirectives.value,
+    );
+  }
+
+  parseAll(source: string | Uint8Array, options?: ParseOptions): unknown[] {
+    const { root, config, parser, bytes, sourceText, offsets } = this.#scan(source, options, true);
+    const read = recordReader(parser);
+    const documents = [];
+    for (let doc = read(root, 12); doc; doc = read(doc, 16)) {
+      const version = versionName(read(doc, 4) >>> 8);
+      documents.push(
+        materialize(
+          read,
+          bytes,
+          createTextReader(bytes.buffer, offsets, sourceText),
+          read(doc, 12),
+          { ...config, version },
+          read(doc, 20),
+        ),
+      );
+    }
+    return documents;
+  }
+
+  stringify(value: unknown, options?: StringifyOptions): string {
+    return stringify(
+      value,
+      this.#version === defaultVersion ? options : { version: this.#version, ...options },
+    );
+  }
+
+  [Symbol.dispose]() {
+    this.#parser = null;
+  }
+}
+
+/** Byte length of the well-formed UTF-8 prefix. */
+export function validUtf8PrefixLength(bytes: Uint8Array) {
+  for (let i = 0; i < bytes.length;) {
+    const lead = bytes[i];
+    if (lead < 0x80) {
+      i++;
+      continue;
+    }
+    if (lead < 0xc2 || lead > 0xf4) return i;
+    const length = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    if (i + length > bytes.length) return i;
+    const second = bytes[i + 1];
+    if (
+      (lead === 0xe0 && second < 0xa0) ||
+      (lead === 0xed && second >= 0xa0) ||
+      (lead === 0xf0 && second < 0x90) ||
+      (lead === 0xf4 && second >= 0x90)
+    )
+      return i;
+    for (let offset = 1; offset < length; offset++) {
+      if ((bytes[i + offset] & 0xc0) !== 0x80) return i;
+    }
+    i += length;
+  }
+  return bytes.length;
+}
+
+const coreInteger = /^(?:[+-]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$/;
+const coreFloat = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+const jsonInteger = /^-?(?:0|[1-9][0-9]*)$/;
+const jsonNumber = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
+
+export function plainType(text: string, schema: Schema | "legacy") {
+  if (schema === "legacy") return legacyType(text);
+  if (schema === "failsafe") return "str";
+  if (schema === "core") {
+    switch (text) {
+      case "":
+      case "~":
+      case "null":
+      case "Null":
+      case "NULL":
+        return "null";
+      case "true":
+      case "True":
+      case "TRUE":
+      case "false":
+      case "False":
+      case "FALSE":
+        return "bool";
+    }
+    const first = text.charCodeAt(0);
+    if ((first >= 48 && first <= 57) || first === 43 || first === 45 || first === 46) {
+      if (coreInteger.test(text)) return "int";
+      if (
+        coreFloat.test(text) ||
+        /^[+-]?\.(?:inf|Inf|INF)$/.test(text) ||
+        /^\.(?:nan|NaN|NAN)$/.test(text)
+      )
+        return "float";
+    }
+    return "str";
+  }
+  if (!text || text === "null") return "null";
+  if (text === "true" || text === "false") return "bool";
+  if (jsonInteger.test(text)) return "int";
+  if (jsonNumber.test(text)) return "float";
+}
+
+export function createTextReader(buffer: ArrayBuffer, offsets: number, sourceText: string) {
+  const index = new DataView(buffer, offsets);
+  function stringOffset(pos: number) {
+    const block = (pos >>> 5) * 8;
+    const preceding = index.getUint32(block, true);
+    // Count only the correction bits strictly before the position in this block.
+    let mask = index.getUint32(block + 4, true) & ((1 << (pos & 31)) - 1);
+    mask -= (mask >>> 1) & 0x55555555;
+    mask = (mask & 0x33333333) + ((mask >>> 2) & 0x33333333);
+    const count = Math.imul((mask + (mask >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
+    return pos - preceding - count;
+  }
+  return offsets
+    ? (start: number, end: number) => sourceText.slice(stringOffset(start), stringOffset(end))
+    : (start: number, end: number) => sourceText.slice(start, end);
+}
+
+export function copyScanBuffer(parser: ParserExports, size: number, offsets: number) {
+  return parser.memory.buffer.slice(
+    0,
+    offsets ? offsets + ((size >>> 5) + 1) * 8 : parser.arenaEnd.value,
+  );
+}
+
+export function recordReader(
+  parser: { memory: { buffer: ArrayBuffer }; records: { value: number } },
+  buffer = parser.memory.buffer,
+) {
+  const records = new DataView(buffer, parser.records.value);
+  return (id: number, offset = 0) => records.getUint32(id * recordSize + offset, true);
+}
+
+export interface PathReader {
+  readText: ReturnType<typeof createTextReader>;
+  sequenceItems(id: number, through: number): readonly number[];
+}
+
+export function materialize(
+  read: ReturnType<typeof recordReader>,
+  input: Uint8Array,
+  text: (start: number, end: number) => string,
+  root: number,
+  options: ReturnType<typeof parseOptions>,
+  directives: number,
+  lookup?: { path: readonly (string | number)[]; reader: PathReader },
+) {
+  const path = lookup?.path;
+  const {
+    version,
+    maxAliasCount: aliasLimit,
+    mappings,
+    uniqueKeys,
+    integers,
+    stringKeys,
+    mapKey,
+    customTags,
+  } = options;
+  const useMap = mappings === "map";
+  const intAsBigInt = integers === "bigint";
+  const legacy = isLegacy(version);
+  const merge = options.merge ?? legacy;
+  const kind = (id: number) => read(id) & 255;
+  const child = (id: number) => read(id, 12);
+  const next = (id: number) => read(id, 16);
+  const fail: (id: number, message: string) => never = (id, message) => {
+    throw new YAMLParseError(message, input, read(id, kind(id) === 9 ? 8 : 4), version);
+  };
+  const anchored = new Map<number, unknown>();
+  const taggedScalars: { type: string; content: string; descriptor: number }[] = [];
+  const arena = new DataView(input.buffer, input.byteOffset);
+  const signatures: number[] = [];
+  const interned = new Map<string, number>();
+  const aliasCounts: number[] = [];
+  const aliasWeights: number[] = [];
+  let orderedCollections: WeakSet<object> | undefined;
+  let bigintKeyLengths: Map<bigint, number> | undefined;
+  let mergeWork = 0;
+  let keyProjectionWork = 0;
+
+  const declaredHandles = directives ? readTagDirectives(directives, read, text, fail) : undefined;
+  const tagToken = (id: number) => text(read(id, 4), read(id, 8));
+  const contentOf = (id: number, tag: number) => {
+    const onError = (message: string) => fail(id, message);
+    return scalarText(id, tag, read, text, input, onError);
+  };
+
+  function plainCode(id: number) {
+    const code = read(id) >>> 8;
+    return code === 14 ? arena.getUint32(read(id, 20), true) : code;
+  }
+
+  function typeOf(id: number, tag: number) {
+    if (tag !== 1) return "str";
+    switch (plainCode(id)) {
+      case 2:
+        return "null";
+      case 3:
+      case 4:
+        return "bool";
+      case 5:
+      case 8:
+      case 12:
+      case 24:
+        return "int";
+      case 6:
+      case 9:
+      case 10:
+      case 11:
+      case 25:
+        return "float";
+      case 15:
+        return "timestamp";
+      default:
+        return "str";
+    }
+  }
+
+  function numberPayload(start: number, end: number, integer: boolean, bigint: boolean) {
+    const negative = arena.getUint8(start);
+    const radix = arena.getUint8(start + 1);
+    const digits = decoder.decode(
+      new Uint8Array(input.buffer, input.byteOffset + start + 2, end - start - 2),
+    );
+    if (integer) {
+      let magnitude;
+      if (radix === 60) {
+        magnitude = 0n;
+        for (const digit of digits.split(":")) magnitude = magnitude * 60n + BigInt(digit);
+      } else {
+        const prefix = radix === 16 ? "0x" : radix === 8 ? "0o" : radix === 2 ? "0b" : "";
+        magnitude = BigInt(prefix + digits);
+      }
+      if (bigint) return negative ? -magnitude : magnitude;
+      return negative ? -Number(magnitude) : Number(magnitude);
+    }
+    const value =
+      radix === 60
+        ? digits.split(":").reduce((n, digit) => n * 60 + Number(digit), 0)
+        : Number(digits);
+    return negative ? -value : value;
+  }
+
+  function plainValue(id: number, asBigInt: boolean) {
+    const code = plainCode(id);
+    const payload = (offset: number) =>
+      read(id) >>> 8 === 14 ? arena.getUint32(read(id, 20) + offset, true) : read(id, offset);
+    switch (code) {
+      case singleLineString:
+        return text(read(id, 4), read(id, 8));
+      case 1:
+        return contentOf(id, 1);
+      case 2:
+        return null;
+      case 3:
+        return false;
+      case 4:
+        return true;
+      case 5: {
+        const number = (payload(20) | 0) * 0x100000000 + payload(12);
+        return asBigInt ? BigInt(number) : number;
+      }
+      case 6:
+        return Number(contentOf(id, 1));
+      case 7:
+        return fail(id, "Scalar does not match the YAML JSON schema");
+      case 8:
+        return asBigInt ? BigInt(contentOf(id, 1)) : Number(contentOf(id, 1));
+      case 9:
+        return NaN;
+      case 10:
+        return Infinity;
+      case 11:
+        return -Infinity;
+      case 12:
+        return asBigInt ? 0n : -0;
+      case 15: {
+        const millis = (payload(20) | 0) * 0x100000000 + payload(12);
+        return new Date(millis);
+      }
+      case 24:
+        return numberPayload(payload(12), payload(20), true, asBigInt);
+      case 25:
+        return numberPayload(payload(12), payload(20), false, false);
+    }
+  }
+
+  function checkGraphDepth(id: number, depth: number, message: string) {
+    if (depth > maxGraphDepth) fail(id, message);
+  }
+
+  function signature(id: number, active = new Set<number>()): number {
+    if (signatures[id] !== undefined) return signatures[id];
+    const tag = kind(id);
+    if (active.has(id)) fail(id, "Cyclic mapping keys are unsupported");
+    checkGraphDepth(id, active.size + 1, "YAML mapping key depth limit exceeded");
+    active.add(id);
+    let result;
+    if (tag === 8 || tag === 9 || tag === 10) {
+      result = signature(tag === 9 ? read(id, 4) : child(id), active);
+    } else if (tag === 4 || tag === 5) {
+      const entries = [];
+      for (let node = child(id); node; node = next(node)) {
+        const key = signature(node, active);
+        if (tag === 5) {
+          node = next(node);
+          entries.push(JSON.stringify([key, signature(node, active)]));
+        } else {
+          entries.push(key);
+        }
+      }
+      if (tag === 5) entries.sort((a, b) => Number(a > b) - Number(a < b));
+      result = JSON.stringify([tag, entries]);
+    } else {
+      const tagged = taggedScalars[id];
+      const content = tagged ? tagged.content : contentOf(id, tag);
+      const type = tagged ? tagged.type : typeOf(id, tag);
+      const resolved = tagged?.descriptor
+        ? taggedValue(tagged.descriptor, type, content, true, id)
+        : tagged
+          ? content
+          : tag === 1
+            ? plainValue(id, true)
+            : content;
+      result =
+        type +
+        ":" +
+        (resolved instanceof Date
+          ? resolved.toISOString()
+          : resolved instanceof Uint8Array
+            ? encodeBase64(resolved)
+            : String(resolved));
+    }
+    active.delete(id);
+    if (typeof result === "string") {
+      if (!interned.has(result)) interned.set(result, interned.size);
+      result = interned.get(result)!;
+    }
+    return (signatures[id] = result);
+  }
+
+  function aliasWeight(id: number, active = new Set<number>()): number {
+    if (aliasWeights[id] !== undefined) return aliasWeights[id];
+    if (active.has(id)) return 1;
+    checkGraphDepth(id, active.size + 1, "YAML alias depth limit exceeded");
+    active.add(id);
+    const tag = kind(id);
+    let weight = 1;
+    if (tag === 9) {
+      const target = read(id, 4);
+      weight = (aliasCounts[target] ?? 1) * aliasWeight(target, active);
+    } else if (tag === 4 || tag === 5 || tag === 8 || tag === 10) {
+      for (let node = child(id); node; node = next(node)) {
+        weight = Math.max(weight, aliasWeight(node, active));
+      }
+    }
+    active.delete(id);
+    return (aliasWeights[id] = weight);
+  }
+
+  function bareNode(id: number) {
+    while (kind(id) === 8 || kind(id) === 10 || kind(id) === 9) {
+      id = kind(id) === 9 ? read(id, 4) : child(id);
+    }
+    return id;
+  }
+
+  function isMergeKey(id: number) {
+    while (kind(id) === 8) id = child(id);
+    return kind(id) === 10
+      ? ((read(id) >>> 8) & 255) === 8
+      : kind(id) === 1 && contentOf(id, 1) === "<<";
+  }
+
+  type Mapping = Record<string, unknown> | Map<unknown, unknown>;
+  const has = (mapping: Mapping, key: unknown) =>
+    mapping instanceof Map ? mapping.has(key) : Object.hasOwn(mapping, stringKey(key));
+  function setProperty(mapping: Record<string, unknown>, key: string, value: unknown) {
+    if (key === "__proto__") {
+      Object.defineProperty(mapping, key, {
+        value,
+        configurable: true,
+        enumerable: true,
+        writable: true,
+      });
+    } else mapping[key] = value;
+  }
+  function set(mapping: Mapping, key: unknown, value: unknown) {
+    if (mapping instanceof Map) mapping.set(key, value);
+    else setProperty(mapping, stringKey(key), value);
+  }
+  function chargeMerge(id: number, units = 1) {
+    mergeWork += units;
+    if (mergeWork > maxMergeWork) fail(id, "YAML merge work limit exceeded");
+  }
+
+  function mergeInto(mapping: Mapping, source: unknown, id: number) {
+    if (orderedCollections?.has(Object(source))) fail(id, "Merge sources must be YAML mappings");
+    const sources = Array.isArray(source) ? source : [source];
+    for (const item of sources) {
+      if (
+        item === null ||
+        typeof item !== "object" ||
+        Array.isArray(item) ||
+        item instanceof Set ||
+        item instanceof Uint8Array ||
+        item instanceof Date ||
+        orderedCollections?.has(item)
+      ) {
+        fail(id, "Merge sources must be YAML mappings");
+      }
+      // Empty mappings still cost one visit, even when they contribute no keys.
+      chargeMerge(id);
+      if (item instanceof Map) {
+        chargeMerge(id, item.size);
+        for (const [key, value] of item) {
+          if (!has(mapping, key)) set(mapping, key, value);
+        }
+      } else {
+        for (const key in item) {
+          if (!Object.hasOwn(item, key)) continue;
+          chargeMerge(id);
+          if (!has(mapping, key)) set(mapping, key, item[key]);
+        }
+      }
+    }
+  }
+
+  // Bound the traversal before native coercion can expand shared references into text.
+  function measureKeyProjection(value: unknown, id: number, json: boolean, depth = 0) {
+    let units = 1;
+    if (typeof value === "string") units += value.length;
+    else if (typeof value === "number") units += 24;
+    else if (typeof value === "boolean") units += 5;
+    else if (typeof value === "bigint" && !json) {
+      bigintKeyLengths ??= new Map();
+      let length = bigintKeyLengths.get(value);
+      if (length === undefined) {
+        length = String(value).length;
+        bigintKeyLengths.set(value, length);
+      }
+      units += length;
+    }
+    keyProjectionWork += units;
+    if (keyProjectionWork > maxKeyProjectionWork || depth > maxGraphDepth) {
+      fail(id, "YAML mapping key projection limit exceeded");
+    }
+    if (Array.isArray(value)) {
+      for (const element of value) measureKeyProjection(element, id, json, depth + 1);
+    } else if (json && value !== null && typeof value === "object" && !(value instanceof Date)) {
+      for (const key in value) {
+        if (!Object.hasOwn(value, key)) continue;
+        measureKeyProjection(key, id, json, depth + 1);
+        measureKeyProjection(Reflect.get(value, key), id, json, depth + 1);
+      }
+    }
+  }
+
+  function properties(id: number, prefix?: string) {
+    let tag = kind(id);
+    let anchor = 0;
+    let explicit;
+    let descriptor = 0;
+    while (tag === 8 || tag === 10) {
+      if (tag === 8) anchor = id;
+      else if (read(id, 20)) {
+        descriptor = read(id, 20);
+        explicit = tagPrefix + builtinNames[(read(id) >>> 8) & 255];
+        if (version === "1.0") {
+          const token = tagToken(id);
+          const caret = token.indexOf("^");
+          if (caret > 1) prefix = token.slice(1, caret);
+        }
+      } else if (version === "1.0") {
+        const resolved = resolveLegacyTag(tagToken(id), prefix, (message) => fail(id, message));
+        explicit = resolved.tag;
+        prefix = resolved.prefix;
+      } else explicit = resolveTag(tagToken(id), declaredHandles, (message) => fail(id, message));
+      id = child(id);
+      tag = kind(id);
+    }
+    return { id, tag, explicit, prefix, anchor, descriptor };
+  }
+
+  function checkKind(node: ReturnType<typeof properties>) {
+    if (!node.descriptor) return;
+    switch (arena.getUint32(node.descriptor, true)) {
+      case 21:
+        fail(node.id, "Expected a sequence for this YAML tag");
+        break;
+      case 22:
+        fail(node.id, "Expected a mapping for this YAML tag");
+        break;
+      case 23:
+        fail(node.id, "Expected a scalar for this YAML tag");
+    }
+  }
+
+  function taggedValue(ptr: number, type: string, content: string, bigint: boolean, id: number) {
+    const code = arena.getUint32(ptr, true);
+    const integer = () =>
+      arena.getInt32(ptr + 20, true) * 0x100000000 + arena.getUint32(ptr + 12, true);
+    switch (code) {
+      case 1:
+        return content;
+      case 2:
+        return null;
+      case 3:
+        return false;
+      case 4:
+        return true;
+      case 5:
+        return bigint && type === "int" ? BigInt(integer()) : integer();
+      case 6:
+        return Number(content);
+      case 8:
+        return bigint && type === "int" ? BigInt(content) : Number(content);
+      case 9:
+        return NaN;
+      case 10:
+        return Infinity;
+      case 11:
+        return -Infinity;
+      case 12:
+        return bigint && type === "int" ? 0n : -0;
+      case 15:
+        return new Date(integer());
+      case 16: {
+        const start = arena.getUint32(ptr + 4, true);
+        const end = arena.getUint32(ptr + 8, true);
+        return new Uint8Array(input.buffer, input.byteOffset + start, end - start).slice();
+      }
+      case 17:
+        return fail(id, "Invalid YAML binary data");
+      case 24:
+        return numberPayload(
+          arena.getUint32(ptr + 12, true),
+          arena.getUint32(ptr + 20, true),
+          type === "int",
+          bigint,
+        );
+      case 25:
+        return numberPayload(
+          arena.getUint32(ptr + 12, true),
+          arena.getUint32(ptr + 20, true),
+          false,
+          false,
+        );
+      default:
+        return fail(id, "Value does not match its explicit YAML tag");
+    }
+  }
+
+  function aliasTarget(id: number) {
+    const target = read(id, 4);
+    const count = (aliasCounts[target] = (aliasCounts[target] ?? 1) + 1);
+    // Count nested alias expansion as well as direct uses.
+    if ((count - 1) * aliasWeight(target) > aliasLimit) fail(id, "Alias limit exceeded");
+    return target;
+  }
+
+  type Ref = { id: number; prefix?: string };
+  let definitions: Map<number, Ref>;
+  function definition(target: number): Ref {
+    // An anchor may be inside a tag wrapper. YAML 1.0 tags may also
+    // inherit a namespace from an ancestor at the definition site.
+    if (version !== "1.0") {
+      let previous = target - 1;
+      while (previous && kind(previous) === 15) previous--;
+      return {
+        id: previous && kind(previous) === 10 && child(previous) === target ? previous : target,
+      };
+    }
+    if (!definitions) {
+      definitions = new Map();
+      index(root);
+    }
+    return definitions.get(target)!;
+
+    function index(raw: number, prefix?: string) {
+      const node = properties(raw, prefix);
+      if (node.anchor) definitions.set(node.anchor, { id: raw, prefix });
+      if (node.tag === 4 || node.tag === 5)
+        for (let item = child(node.id); item; item = next(item)) index(item, node.prefix);
+    }
+  }
+
+  let aliasDepth = 0;
+  // A selected child may refer back to an ancestor which contains that same child.
+  const selectedCollections = path?.length ? new Map() : undefined;
+  function value(
+    raw: number,
+    forceString: boolean,
+    inheritedPrefix?: string,
+    forceMap = false,
+  ): unknown {
+    if (!customTags.length && read(raw) === ((singleLineString << 8) | 1))
+      return text(read(raw, 4), read(raw, 8));
+    const node = properties(raw, inheritedPrefix);
+    const { id, tag, anchor, explicit, prefix, descriptor } = node;
+    if (tag === 9) {
+      const target = aliasTarget(id);
+      if (path?.length && !anchored.has(target)) {
+        checkGraphDepth(id, ++aliasDepth, "YAML alias depth limit exceeded");
+        const ref = definition(target);
+        value(ref.id, false, ref.prefix);
+        aliasDepth--;
+      }
+      const resolved = anchored.get(target);
+      if (resolved === undefined) fail(id, "An alias cannot resolve to itself");
+      if (forceString) {
+        const bare = bareNode(target);
+        const tag = kind(bare);
+        if (tag === 4 || tag === 5) fail(id, "Expected a scalar mapping key");
+        return contentOf(bare, tag);
+      }
+      return resolved;
+    }
+    if (explicit) checkKind(node);
+    const ordered = explicit === tagUri.omap;
+    const pairs = explicit === tagUri.pairs;
+    const asSet = explicit === tagUri.set;
+    if (forceString) {
+      if (tag === 4 || tag === 5) fail(id, "Expected a scalar mapping key");
+      const content = contentOf(id, tag);
+      if (anchor) anchored.set(anchor, content);
+      return content;
+    }
+    if (!forceMap && selectedCollections?.has(id)) return selectedCollections.get(id);
+    if (tag === 4) {
+      if (ordered || pairs) {
+        const result: Map<unknown, unknown> | unknown[] = ordered ? new Map() : [];
+        selectedCollections?.set(id, result);
+        (orderedCollections ??= new WeakSet()).add(result);
+        const keys = ordered ? new Set() : undefined;
+        if (anchor) anchored.set(anchor, result);
+        for (let node = child(id); node; node = next(node)) {
+          const bare = bareNode(node);
+          const itemKind = kind(bare);
+          let keyId = node;
+          let key;
+          let itemValue;
+          let entry;
+          if (itemKind === 5) {
+            keyId = child(bare);
+            if (!keyId || next(next(keyId))) fail(node, "Expected one key per YAML ordered entry");
+            entry = value(node, false, prefix, ordered);
+            const pair =
+              entry instanceof Map
+                ? entry.entries().next().value
+                : Object.entries(entry as Record<string, unknown>)[0];
+            if (!pair) fail(node, "Expected one key per YAML ordered entry");
+            [key, itemValue] = pair;
+            if (ordered && !(entry instanceof Map)) key = value(keyId, stringKeys, prefix);
+          } else {
+            if (itemKind !== 1 && itemKind !== 2 && itemKind !== 3 && itemKind !== 6) {
+              fail(node, "Expected a scalar or a mapping with one key");
+            }
+            key = value(node, stringKeys, prefix);
+            itemValue = null;
+            if (pairs) {
+              entry = useMap ? new Map() : {};
+              set(entry, useMap ? key : stringKey(key ?? ""), itemValue);
+            }
+          }
+          if (result instanceof Map) {
+            const identity = signature(keyId);
+            if (keys!.has(identity)) fail(keyId, "Duplicate YAML ordered mapping key");
+            keys!.add(identity);
+            result.set(key, itemValue);
+          } else result.push(entry);
+        }
+        return result;
+      }
+      const list: unknown[] = [];
+      selectedCollections?.set(id, list);
+      // Publish anchored collections before traversing their members so aliases can form cycles.
+      if (anchor) anchored.set(anchor, list);
+      for (let node = child(id); node; node = next(node)) list.push(value(node, false, prefix));
+      return list;
+    }
+    if (tag === 5) {
+      const keepKeys = useMap || forceMap || asSet;
+      const members = asSet ? new Set<unknown>() : undefined;
+      const entries = !asSet && keepKeys ? new Map<unknown, unknown>() : undefined;
+      const keyed = members ?? entries;
+      const object: Record<string, unknown> | undefined = keyed ? undefined : {};
+      const mapping = keyed ?? object!;
+      if (!forceMap) selectedCollections?.set(id, mapping);
+      if (anchor) anchored.set(anchor, mapping);
+      let projected;
+      let canonical;
+      const customKeys = mapKey && uniqueKeys ? new Set() : undefined;
+      const explicitKeys = merge && !asSet && !forceMap ? new Set() : undefined;
+      for (let node = child(id); node;) {
+        const keyId = node;
+        node = next(node);
+        if (explicitKeys && isMergeKey(keyId)) {
+          mergeInto(entries ?? object!, value(node, false, prefix), node);
+          node = next(node);
+          continue;
+        }
+        const key = value(keyId, stringKeys, prefix);
+        if (customKeys) {
+          const identity = mapKey!(key);
+          if (customKeys.has(identity)) fail(keyId, "Duplicate YAML mapping key");
+          customKeys.add(identity);
+        }
+        let property;
+        let objectKey = "";
+        if (typeof key === "string") {
+          property = objectKey = key;
+          if (projected?.has(key)) fail(keyId, "Mapping keys collide in the JavaScript result");
+          if (
+            uniqueKeys &&
+            !mapKey &&
+            (explicitKeys
+              ? explicitKeys.has(key)
+              : keyed
+                ? keyed.has(key)
+                : Object.hasOwn(object!, key))
+          ) {
+            fail(keyId, "Duplicate YAML mapping key");
+          }
+        } else {
+          const identity = signature(keyId);
+          if (keepKeys) {
+            property = key;
+          } else if (key !== null && typeof key === "object") {
+            const json = !Array.isArray(key);
+            measureKeyProjection(key, keyId, json);
+            property = objectKey = json ? JSON.stringify(key) : String(key);
+          } else {
+            property = objectKey = key === null ? "" : stringKey(key);
+          }
+          projected ??= new Map();
+          canonical ??= new Map();
+          if (
+            (explicitKeys
+              ? explicitKeys.has(property)
+              : keyed
+                ? keyed.has(property)
+                : Object.hasOwn(object!, objectKey)) &&
+            projected.get(property) !== identity
+          ) {
+            fail(keyId, "Mapping keys collide in the JavaScript result");
+          }
+          if (canonical.has(identity)) {
+            if (uniqueKeys && !mapKey) fail(keyId, "Duplicate YAML mapping key");
+            const previous = canonical.get(identity);
+            if (previous !== property && !(Number.isNaN(previous) && Number.isNaN(property))) {
+              if (keyed) keyed.delete(previous);
+              else delete object![previous];
+              projected.delete(previous);
+            }
+          }
+          projected.set(property, identity);
+          canonical.set(identity, property);
+        }
+        explicitKeys?.add(property);
+        const resolved = value(node, false, prefix);
+        if (object) setProperty(object, objectKey, resolved);
+        else if (entries) entries.set(property, resolved);
+        else {
+          if (resolved !== null) fail(node, "YAML set values must be null");
+          members!.add(property);
+        }
+        node = next(node);
+      }
+      return mapping;
+    }
+    if (customTags.length) {
+      let content;
+      const definition = customTags.find((candidate) => {
+        if (explicit) return candidate.tag === explicit;
+        if (tag !== 1 || !candidate.default || !candidate.test) return false;
+        content ??= contentOf(id, tag);
+        candidate.test.lastIndex = 0;
+        return candidate.test.test(content);
+      });
+      if (definition) {
+        const resolved = definition.resolve(
+          content ?? contentOf(id, tag),
+          (message) => fail(id, message),
+          options,
+        );
+        if (anchor) anchored.set(anchor, resolved);
+        return resolved;
+      }
+    }
+    if (tag === 1 && !explicit) {
+      const resolved = plainValue(id, intAsBigInt);
+      if (anchor) anchored.set(anchor, resolved);
+      return resolved;
+    }
+    const content = contentOf(id, tag);
+    const type =
+      descriptor && explicit !== tagUri.merge ? explicit!.slice(tagPrefix.length) : "str";
+    if (explicit) taggedScalars[id] = { type, content, descriptor };
+    const resolved = descriptor ? taggedValue(descriptor, type, content, intAsBigInt, id) : content;
+    if (anchor) anchored.set(anchor, resolved);
+    return resolved;
+  }
+  function dereference(ref: Ref) {
+    let node = properties(ref.id, ref.prefix);
+    if (node.tag === 9) {
+      const def = definition(aliasTarget(node.id));
+      node = properties(def.id, def.prefix);
+    }
+    checkKind(node);
+    return node;
+  }
+
+  function stringKey(key: unknown): string {
+    // oxlint-disable-next-line typescript/no-base-to-string -- Object mapping keys use JavaScript string coercion.
+    return String(key);
+  }
+
+  function propertyName(keyId: number, prefix?: string): string {
+    const key = value(keyId, false, prefix);
+    if (key === null) return "";
+    if (typeof key === "object") {
+      const json = !Array.isArray(key);
+      measureKeyProjection(key, keyId, json);
+      return json ? JSON.stringify(key) : String(key);
+    }
+    return stringKey(key);
+  }
+
+  function field(node: ReturnType<typeof dereference>, name: string, depth = 0): Ref | undefined {
+    checkGraphDepth(node.id, depth, "YAML merge depth limit exceeded");
+    if (node.tag !== 5 || node.explicit === tagUri.set)
+      fail(node.id, "Merge sources must be YAML mappings");
+    const sources: Ref[] = [];
+    for (let key = child(node.id); key;) {
+      const item = next(key);
+      if (depth) chargeMerge(key);
+      if (merge && isMergeKey(key)) sources.push({ id: item, prefix: node.prefix });
+      else if (propertyName(key, node.prefix) === name) return { id: item, prefix: node.prefix };
+      key = next(item);
+    }
+    for (const source of sources) {
+      chargeMerge(source.id);
+      const base = dereference(source);
+      if (base.tag === 4) {
+        if (base.explicit === tagUri.omap || base.explicit === tagUri.pairs)
+          fail(base.id, "Merge sources must be YAML mappings");
+        for (let item = child(base.id); item; item = next(item)) {
+          chargeMerge(item);
+          const hit = field(dereference({ id: item, prefix: base.prefix }), name, depth + 1);
+          if (hit) return hit;
+        }
+      } else {
+        const hit = field(base, name, depth + 1);
+        if (hit) return hit;
+      }
+    }
+  }
+
+  let ref: Ref = { id: root };
+  if (!lookup) return value(root, false);
+  const selectedPath = lookup.path;
+  for (let i = 0; i < selectedPath.length; i++) {
+    const key = selectedPath[i];
+    const node = dereference(ref);
+    if (node.explicit === tagUri.set) return undefined;
+    if (node.explicit === tagUri.omap) {
+      let hit: Ref | undefined;
+      for (let item = child(node.id); item; item = next(item)) {
+        const entry = dereference({ id: item, prefix: node.prefix });
+        if (entry.tag === 5) {
+          const k = child(entry.id);
+          if (!k || next(next(k))) fail(item, "Expected one key per YAML ordered entry");
+          if (value(k, false, entry.prefix) === key) {
+            hit = { id: next(k), prefix: entry.prefix };
+            break;
+          }
+        } else if (value(item, false, node.prefix) === key) {
+          return i + 1 === selectedPath.length ? null : undefined;
+        }
+      }
+      if (!hit) return undefined;
+      ref = hit;
+      continue;
+    }
+    if (node.tag === 5 && typeof key === "string") {
+      const hit = field(node, key);
+      if (!hit) return undefined;
+      ref = hit;
+    } else if (node.tag === 4 && typeof key === "number" && Number.isSafeInteger(key) && key >= 0) {
+      const item = lookup.reader.sequenceItems(node.id, key)[key];
+      if (!item) return undefined;
+      ref = { id: item, prefix: node.prefix };
+      if (node.explicit === tagUri.pairs && dereference(ref).tag !== 5) {
+        const name = stringKey(value(item, false, node.prefix) ?? "");
+        if (i + 1 === selectedPath.length) return { [name]: null };
+        return i + 2 === selectedPath.length && selectedPath[i + 1] === name ? null : undefined;
+      }
+    } else return undefined;
+  }
+  return value(ref.id, false, ref.prefix);
+}

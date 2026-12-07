@@ -1,0 +1,149 @@
+import { record } from "./parsed-value.ts";
+import { expect, test } from "@rstest/core";
+import { YAML, YAMLParseError } from "wasm-yaml";
+
+test("default object mapping, optional nested Map and exact bigint values", () => {
+  using yaml = new YAML();
+  expect(yaml.parse("42", { integers: "number" })).toBe(42);
+  expect(yaml.parse("outer: {n: 42}")).toStrictEqual({ outer: { n: 42 } });
+  expect(
+    yaml.parse("outer: {1: 9007199254740993, '1': 42.0}", { mappings: "map", integers: "bigint" }),
+  ).toStrictEqual(
+    new Map([
+      [
+        "outer",
+        new Map<string | bigint, number | bigint>([
+          [1n, 9007199254740993n],
+          ["1", 42],
+        ]),
+      ],
+    ]),
+  );
+  expect(() => yaml.parse("1: a\n'1': b")).toThrow(/collide/);
+});
+
+test("duplicate keys compare resolved YAML values, including collection keys", () => {
+  using yaml = new YAML();
+  expect(() => yaml.parse("11: a\n0xB: b")).toThrow(/Duplicate/);
+  expect(() => yaml.parse("{[1, 2]: a, [1, 2]: b}", { mappings: "map" })).toThrow(/Duplicate/);
+  expect(yaml.parse("11: a\n0xB: b", { uniqueKeys: false })).toStrictEqual({ 11: "b" });
+});
+
+test("binary node IDs preserve both aliases and cycles", () => {
+  using yaml = new YAML();
+  const result = record(yaml.parse("root: &root { loop: *root }\nref: *root"));
+  expect(result.root).toBe(result.ref);
+  expect(record(result.root).loop).toBe(result.root);
+  expect(() => yaml.parse("&root *root")).toThrow(YAMLParseError);
+  expect(() => yaml.parse("*unknown")).toThrow(YAMLParseError);
+});
+
+test("tagged anchors preserve scalar types and collection identity", () => {
+  using yaml = new YAML();
+  const source = [
+    "string: !!str &text 42",
+    "stringAlias: *text",
+    "integer: &number !!int '9007199254740993'",
+    "integerAlias: *number",
+    "cycle: !!map &node {self: *node}",
+    "cycleAlias: *node",
+  ].join("\n");
+  const result = record(yaml.parse(source, { integers: "bigint" }));
+  expect(result.string).toBe("42");
+  expect(result.stringAlias).toBe("42");
+  expect(result.integer).toBe(9007199254740993n);
+  expect(result.integerAlias).toBe(9007199254740993n);
+  expect(result.cycle).toBe(result.cycleAlias);
+  expect(record(result.cycle).self).toBe(result.cycle);
+});
+
+test("alias budget permits exactly 100 direct uses by default", () => {
+  using yaml = new YAML();
+  const source = (count: number) => "a: &a []\nrefs: [" + Array(count).fill("*a").join(", ") + "]";
+  expect(yaml.parse(source(100))).toHaveProperty("refs.length", 100);
+  expect(() => yaml.parse(source(101))).toThrow(/Alias limit/);
+  expect(() => yaml.parse(source(1), { maxAliasCount: 0 })).toThrow(/Alias limit/);
+  expect(() => yaml.parse(source(1), { maxAliasCount: -1 })).toThrow(RangeError);
+  expect(yaml.parse(source(101), { maxAliasCount: 101 })).toHaveProperty("refs.length", 101);
+  expect(yaml.parse("a: &a 1", { maxAliasCount: 0 })).toHaveProperty("a", 1);
+});
+
+test("UTF-8 input, BOM, malformed byte offset, and YAML directives", () => {
+  using yaml = new YAML();
+  const encoder = new TextEncoder();
+  expect(yaml.parse(encoder.encode("\uFEFF%YAML 1.2\n---\n日本語: yes"))).toStrictEqual({
+    日本語: "yes",
+  });
+  expect(() => yaml.parse(Uint8Array.of(97, 10, 0xff))).toThrow(
+    expect.objectContaining({
+      name: "YAMLParseError",
+      line: 2,
+      column: 1,
+      byteOffset: 2,
+    }),
+  );
+  expect(yaml.parse("%YAML 1.1\n---\nfoo: yes")).toStrictEqual({ foo: true });
+});
+
+test("different schemas resolve plain scalars", () => {
+  using yaml = new YAML();
+  expect(yaml.parse("a: true\nb: 42", { schema: "failsafe" })).toStrictEqual({
+    a: "true",
+    b: "42",
+  });
+  expect(yaml.parse('{"a":1}', { schema: "json" })).toStrictEqual({ a: 1 });
+  expect(() => yaml.parse("undef", { schema: "json" })).toThrow(YAMLParseError);
+  expect(() => yaml.parse("---\n1\n---\n2")).toThrow(YAMLParseError);
+});
+
+test("single-document parsing returns null for empty input and null documents", () => {
+  using yaml = new YAML();
+  const encoder = new TextEncoder();
+  for (const source of ["", "  \r\n", "# comment\n", "---\n", "null\n", "~\n"]) {
+    expect(yaml.parse(source)).toBe(null);
+    expect(yaml.parse(encoder.encode(source))).toBe(null);
+  }
+  expect(yaml.parseAll("# comment\n")).toStrictEqual([]);
+  expect(yaml.parseAll("---\n")).toStrictEqual([null]);
+});
+
+test("plain scalar records preserve large numbers, signed zero and schema rules", () => {
+  using yaml = new YAML();
+  const source = "[-0, -0x1, 0xFFFFFFFFFFFFFFFFFFFFFFFF, 1.5e2, -.inf, .NaN, off, TRUE]";
+  expect(yaml.parse(source, { integers: "bigint" })).toStrictEqual([
+    0n,
+    "-0x1",
+    0xffffffffffffffffffffffffn,
+    150,
+    -Infinity,
+    NaN,
+    "off",
+    true,
+  ]);
+  expect(yaml.parse("[-0, -1e-999, 0, 1e999]", { schema: "json" })).toStrictEqual([
+    -0,
+    -0,
+    0,
+    Infinity,
+  ]);
+  expect(() => yaml.parse("[01]", { schema: "json" })).toThrow(YAMLParseError);
+  expect(yaml.parse("[TRUE, 0x10]", { schema: "failsafe" })).toStrictEqual(["TRUE", "0x10"]);
+});
+
+test("reuses growing memory and keeps previous JS values alive after disposal", () => {
+  let parser;
+  let previous;
+  {
+    using yaml = new YAML();
+    parser = yaml;
+    previous = record(yaml.parse("__proto__: { own: yes }\nx: [1]"));
+    expect(yaml.parse("x: " + "a".repeat(128 * 1024))).toHaveProperty("x.length", 128 * 1024);
+    expect(() => yaml.parse("[broken")).toThrow(YAMLParseError);
+    expect(yaml.parse("x: [2]")).toStrictEqual({ x: [2] });
+  }
+  expect(Object.getPrototypeOf(previous)).toBe(Object.prototype);
+  expect(previous.__proto__).toStrictEqual({ own: "yes" });
+  expect(previous.x).toStrictEqual([1]);
+  expect(() => parser.parse("x")).toThrow(TypeError);
+  parser[Symbol.dispose]();
+});
