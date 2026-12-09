@@ -75,6 +75,21 @@ export class SourceLines {
     return end + this.breakAt(end);
   }
 
+  // Empty lines immediately following a keep-chomp block belong to its value.
+  // When an edit exposes new lines to that block, include them in the edit.
+  afterBlankLines(start: number) {
+    let at = start;
+    while (at < this.bytes.length) {
+      while (horizontal(this.bytes[at])) at++;
+      if (at === this.bytes.length) return at;
+      const width = this.breakAt(at);
+      if (!width) break;
+      at += width;
+      start = at;
+    }
+    return start;
+  }
+
   newline(at: number) {
     const previous = this.breakBefore(at);
     if (previous) return decoder.decode(this.bytes.subarray(at - previous, at));

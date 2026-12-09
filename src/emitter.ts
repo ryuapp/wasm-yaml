@@ -2,6 +2,7 @@
 import type { StringifyOptions, YAMLNode, Scalar, YAMLMap, YAMLSeq } from "./types.ts";
 import { effectiveSchema, plainType } from "./runtime.ts";
 import { encodeBase64 } from "./base64.ts";
+import { tagPrefix } from "./tags.ts";
 import { defaultVersion, isLegacy, numberText, versionCode } from "./versions.ts";
 
 function primitive(value: unknown): Scalar {
@@ -134,8 +135,9 @@ export function stringifyFragment(
   version: StringifyOptions["version"],
   source = "",
   rootAnchor = "",
+  verbatim = false,
 ): string {
-  return emitValue(value, { version }, true, source, rootAnchor);
+  return emitValue(value, { version }, true, source, rootAnchor, verbatim);
 }
 
 function emitValue(
@@ -144,6 +146,7 @@ function emitValue(
   fragment: boolean,
   source = "",
   rootAnchor = "",
+  verbatim = false,
 ): string {
   const root = nodeFromJS(value, source, rootAnchor);
   const width = options?.indent ?? 2;
@@ -155,16 +158,18 @@ function emitValue(
   // Explicit float tags follow the document version even under the failsafe schema.
   const legacyNumbers = schema === "legacy" || (schema === "failsafe" && isLegacy(version));
   const lines: string[] = [];
-  const tagPrefix = version === "1.0" ? "!" : "!!";
+  function builtinTag(name: string) {
+    return verbatim ? "!<" + tagPrefix + name + ">" : (version === "1.0" ? "!" : "!!") + name;
+  }
 
   function properties(node: YAMLNode) {
     const fields: string[] = [];
     if (node.anchor) fields.push("&" + node.anchor);
-    if (node.tag) fields.push(tagPrefix + node.tag.slice("tag:yaml.org,2002:".length));
+    if (node.tag) fields.push(builtinTag(node.tag.slice(tagPrefix.length)));
     else if (node.type === "scalar" && typeof node.value !== "string") {
       const text = scalar(node, schema, legacyNumbers);
       const type = node.value instanceof Date ? "timestamp" : plainType(text, "core");
-      if (type && type !== plainType(text, schema)) fields.push(tagPrefix + type);
+      if (type && type !== plainType(text, schema)) fields.push(builtinTag(type));
     }
     return fields.join(" ");
   }

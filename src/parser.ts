@@ -1,12 +1,18 @@
 import {
+  anchorDefinition,
+  builtinTag,
   copyScanBuffer,
   createParserInstance,
   createTextReader,
+  findMappingKey,
+  findOrderedEntry,
+  isMergeKey,
   materialize,
   type PathReader,
   parseOptions,
   recordReader,
   scanInput,
+  singleLineString,
   YAMLParseError,
 } from "./runtime.ts";
 import { scalarText } from "./scalar-text.ts";
@@ -180,8 +186,40 @@ export class YAMLDocument {
         return items;
       },
     };
+    const doc = read(root, 12);
+    const version = doc ? versionName(read(doc, 4) >>> 8) : this.#version;
+    const directives = doc ? read(doc, 20) : 0;
+    function fail(id: number, message: string): never {
+      throw new YAMLParseError(message, bytes, read(id, 4), version);
+    }
+    function content(id: number, kind: number) {
+      return scalarText(id, kind, read, readText, bytes, (message) => fail(id, message));
+    }
+    let resolvedKeys: Map<number, unknown>;
+    function resolveKey(raw: number) {
+      const key = unwrap(raw, read);
+      const kind = read(key) & 255;
+      if (![1, 2, 3, 6].includes(kind)) return undefined;
+      if (raw === key && (kind !== 1 || read(key) >>> 8 === singleLineString)) {
+        return content(key, kind);
+      }
+      resolvedKeys ??= new Map();
+      if (!resolvedKeys.has(raw)) {
+        resolvedKeys.set(
+          raw,
+          materialize(read, bytes, readText, raw, parseOptions(undefined, version), directives),
+        );
+      }
+      return resolvedKeys.get(raw);
+    }
+    function mappingKey(key: number) {
+      if (isLegacy(version) && isMergeKey(key, read, content)) return undefined;
+      return resolveKey(key);
+    }
+    function orderedSource(item: number) {
+      return (read(item) & 255) === 9 ? anchorDefinition(read(item, 4), read) : item;
+    }
     this.#lookup = (path) => {
-      const doc = read(root, 12);
       if (!doc) {
         return {
           id: 0,
@@ -199,19 +237,40 @@ export class YAMLDocument {
           bytes,
         };
       }
-      const version = versionName(read(doc, 4) >>> 8);
       let id = unwrap(read(doc, 12), read);
       let parent = 0;
       let entry = 0;
       let raw = read(doc, 12);
       let depth = 0;
       let size = 0;
+      let ordered: Location["ordered"];
       for (const segment of path) {
         const kind = read(id) & 255;
         let child = read(id, 12);
         size = 0;
         let first = child;
-        if (
+        if (kind === 4 && builtinTag(raw, read) === "omap") {
+          const hit = findOrderedEntry(
+            id,
+            segment,
+            read,
+            (item) => ({ id: unwrap(orderedSource(item), read) }),
+            (key) => resolveKey(orderedSource(key)),
+            fail,
+          );
+          if (!hit) break;
+          // An aliased entry owns only the alias token here. Replacing it must
+          // leave the anchor definition and other consumers untouched.
+          const alias = (read(hit.item) & 255) === 9;
+          ordered = { parent: id, entry: hit.item, implicit: !hit.value, alias };
+          parent = hit.value && !alias ? hit.entry.id : id;
+          entry = alias ? hit.item : hit.key;
+          raw = alias ? hit.item : hit.value || hit.item;
+          id = unwrap(raw, read);
+          depth++;
+          if (!hit.value) break;
+          continue;
+        } else if (
           kind === 4 &&
           typeof segment === "number" &&
           Number.isSafeInteger(segment) &&
@@ -221,25 +280,12 @@ export class YAMLDocument {
           child = items[segment];
           size = items.length;
           first = child;
-        } else if (kind === 5 && typeof segment === "string") {
-          while (child) {
-            const key = unwrap(child, read);
-            const keyKind = read(key) & 255;
-            const value = read(child, 16);
-            if (
-              [1, 2, 3, 6].includes(keyKind) &&
-              scalarText(key, keyKind, read, readText, bytes, (message) => {
-                throw new YAMLParseError(message, bytes, read(key, 4), version);
-              }) === segment
-            ) {
-              first = child;
-              child = value;
-              break;
-            }
-            child = read(value, 16);
-          }
+        } else if (kind === 5) {
+          first = findMappingKey(child, read, segment, mappingKey);
+          child = first && read(first, 16);
         } else break;
         if (!child) break;
+        ordered = undefined;
         depth++;
         parent = id;
         entry = first;
@@ -248,6 +294,7 @@ export class YAMLDocument {
       }
       return {
         id,
+        ordered,
         raw,
         depth,
         size,
@@ -258,7 +305,7 @@ export class YAMLDocument {
         bytes,
         docRoot: read(doc, 12),
         reader,
-        directives: read(doc, 20),
+        directives,
         sourceText,
       };
     };
@@ -288,7 +335,10 @@ export class YAMLDocument {
   rangeAt(path: readonly (string | number)[]): SourceRange | undefined {
     this.#ensureScanned();
     const loc = this.#lookup(path);
-    if (loc.id && loc.depth === path.length) return nodeRange(loc.id, loc.read);
+    if (loc.id && loc.depth === path.length) {
+      const range = nodeRange(loc.id, loc.read);
+      return loc.ordered?.implicit ? [range[1], range[1]] : range;
+    }
   }
 
   /** Set or create a value in this document. */
@@ -326,6 +376,7 @@ export class YAMLDocument {
     function batchable(loc: Location) {
       const kind = loc.read(loc.id) & 255;
       return (
+        !loc.ordered?.implicit &&
         (kind === 1 || kind === 2 || kind === 3) &&
         loc.raw === loc.id &&
         loc.read(loc.id, 4) < loc.read(loc.id, 8) &&
@@ -430,6 +481,7 @@ export class YAMLDocument {
       },
       get style(): Scalar["style"] | undefined {
         const loc = current();
+        if (loc.ordered?.implicit) return undefined;
         const pending = doc.#edits.get(`${loc.id}:value`);
         if (pending) return pending.style;
         const kind = loc.read(loc.id) & 255;
@@ -492,16 +544,23 @@ export class YAMLDocument {
     const loc = this.#lookup(path);
     if (!loc.id || loc.depth !== path.length) return this;
     if (!loc.parent) return this.set([], null);
-    this.#layoutEdit = checkAliases(
-      loc,
-      removeEntry(
-        layout(loc.parent, loc.read),
-        loc.entry,
-        new SourceLines(loc.bytes, isLegacy(loc.version)),
-        path.length > 1,
-        this.#comments,
-      ),
-    );
+    const { parent, entry } = loc.ordered ?? loc;
+    const collection = layout(parent, loc.read);
+    const lines = new SourceLines(loc.bytes, isLegacy(loc.version));
+    const edit = removeEntry(collection, entry, lines, path.length > 1, this.#comments);
+    if (!collection.flow) {
+      const previous = collection.items.find((item) => item.end === edit.range[0]);
+      if (previous) {
+        const tail = lastContent(previous.value, loc.read);
+        if (
+          (loc.read(tail) & 255) === 6 &&
+          loc.bytes.subarray(loc.read(tail, 4), blockHeaderEnd(tail, loc.read)).includes(43)
+        ) {
+          edit.range = [edit.range[0], lines.afterBlankLines(edit.range[1])];
+        }
+      }
+    }
+    this.#layoutEdit = checkAliases(loc, edit);
     return this;
   }
 
@@ -514,6 +573,7 @@ export class YAMLDocument {
 type ReadRecord = (id: number, offset?: number) => number;
 
 interface Location {
+  ordered?: { parent: number; entry: number; implicit: boolean; alias: boolean };
   reader: PathReader;
   directives: number;
   docRoot: number;
@@ -531,6 +591,16 @@ interface Location {
 
 function blockHeaderEnd(id: number, read: ReadRecord) {
   return read(id, 4) + ((read(id) >>> 8) & 255);
+}
+
+function lastContent(id: number, read: ReadRecord) {
+  while ([4, 5].includes(read(id) & 255)) {
+    let child = read(id, 12);
+    if (!child) break;
+    while (read(child, 16)) child = read(child, 16);
+    id = unwrap(child, read);
+  }
+  return id;
 }
 
 function inlinePosition(loc: Location) {
@@ -591,6 +661,7 @@ function scalarStyleEdit(
     const rows = value.split("\n");
     if (value.endsWith("\n")) rows.pop();
     const chomp = !value.endsWith("\n") ? "-" : value === "\n" || value.endsWith("\n\n") ? "+" : "";
+    if (chomp === "+") end = lines.afterBlankLines(end);
     let body = "";
     let previous = "";
     for (const row of rows) {
@@ -626,11 +697,11 @@ function setEdit(
   let depth = loc.depth;
   const existing = depth === path.length;
   const kind = read(id) & 255;
-  const empty = !id || (kind === 1 && read(id, 4) === read(id, 8));
+  const empty = !id || loc.ordered?.implicit || (kind === 1 && read(id, 4) === read(id, 8));
+  const orderedMap = kind === 4 && builtinTag(loc.raw, read) === "omap";
   if (!existing && !empty) {
     const segment = path[depth];
-    if (!(kind === 5 && typeof segment === "string") && !(kind === 4 && segment === loc.size))
-      return;
+    if (kind !== 5 && !orderedMap && !(kind === 4 && segment === loc.size)) return;
     depth++;
   }
   for (let i = path.length - 1; i >= depth; i--) {
@@ -639,16 +710,32 @@ function setEdit(
     else if (segment === 0) value = [value];
     else return;
   }
+  if (!existing && orderedMap) value = new Map([[path[loc.depth], value]]);
+  if (loc.ordered?.alias) value = new Map([[path[loc.depth - 1], value]]);
   let anchor = 0;
-  if (existing || empty) {
+  let tag = 0;
+  if ((existing || empty) && !loc.ordered?.implicit) {
     for (let property = loc.raw; property !== id; property = read(property, 12)) {
       if ((read(property) & 255) === 8) anchor = property;
+      else tag = property;
     }
   }
   const anchorName = anchor
     ? new TextDecoder().decode(bytes.subarray(read(anchor, 4), read(anchor, 8)))
     : "";
-  let text = stringifyFragment(value, version, loc.sourceText, anchorName);
+  let verbatim = false;
+  for (let directive = loc.directives; directive; directive = read(directive, 16)) {
+    if (loc.reader.readText(read(directive, 4), read(directive, 8)) === "!!") {
+      verbatim = true;
+      break;
+    }
+  }
+  let text = stringifyFragment(value, version, loc.sourceText, anchorName, verbatim);
+  if (loc.ordered?.alias) return { range: aliasRange(id, read), text };
+  if (loc.ordered?.implicit) {
+    const end = nodeRange(id, read)[1];
+    return { range: [end, end], text: ": " + text };
+  }
   if (!id) {
     const end = bytes.length;
     if (end && !lines.breakBefore(end)) text = "\n" + text;
@@ -660,13 +747,7 @@ function setEdit(
     const edit = insertEntry(layout(id, read), text, lines, key);
     if (edit.range[0] === bytes.length && !lines.breakBefore(bytes.length)) {
       // A new separator at EOF would become part of an unterminated block scalar.
-      let tail = id;
-      while ([4, 5].includes(read(tail) & 255)) {
-        let child = read(tail, 12);
-        if (!child) break;
-        while (read(child, 16)) child = read(child, 16);
-        tail = unwrap(child, read);
-      }
+      const tail = lastContent(id, read);
       if ((read(tail) & 255) === 6 && read(tail, 8) === bytes.length) {
         const body = read(tail, 12);
         const lastLine = bytes.subarray(Math.max(body, lines.start(bytes.length)));
@@ -690,9 +771,8 @@ function setEdit(
     return edit;
   }
   let [start, end] = contentRange(id, read);
-  // Leave a standalone anchor and the comments between it and its content in place.
-  const keepAnchor = !empty && loc.raw === anchor && read(anchor, 12) === id;
-  if (keepAnchor) text = text.slice(anchorName.length + 2);
+  // Keep the original anchor in the source, including its position relative to comments.
+  if (anchor) text = text.slice(anchorName.length + 2);
   if (kind === 6) {
     // Replacing the block also consumes its header, including the inline comment.
     const headerEnd = blockHeaderEnd(id, read);
@@ -701,11 +781,11 @@ function setEdit(
       bytes.subarray(headerEnd, nextLine - lines.breakBefore(nextLine)),
     );
   }
-  if (loc.raw !== id && !keepAnchor) {
-    for (let property = loc.raw; property !== id; property = read(property, 12)) {
-      if (empty) end = read(property, 8);
-    }
-    start = read(loc.raw, 4) - Number((read(loc.raw) & 255) === 8);
+  if (loc.raw !== id && empty) {
+    // Insert at the last property, before any trailing comment on the empty node.
+    const last = anchor && read(anchor, 12) === id ? anchor : tag;
+    start = end = read(last, 8);
+    if (last === anchor) text = " " + text;
   } else if (empty && loc.parent) {
     const mapping = (read(loc.parent) & 255) === 5;
     const indicator = read(loc.raw, 24);
@@ -729,8 +809,15 @@ function setEdit(
   ) {
     text = "  " + text;
   }
+  if (tag) {
+    // Drop only the obsolete tag and its horizontal separator.
+    let after = read(tag, 8);
+    while (after < start && (bytes[after] === 32 || bytes[after] === 9)) after++;
+    text = loc.reader.readText(after, start) + text;
+    start = read(tag, 4);
+  }
   while (end > start && lines.breakBefore(end)) end -= lines.breakBefore(end);
-  if (empty && !loc.parent && start === end) {
+  if (empty && !loc.parent && loc.raw === id && start === end) {
     if (start && !lines.breakBefore(start)) text = "\n" + text;
     if (end < bytes.length) text += "\n";
   }
@@ -791,7 +878,7 @@ function layout(id: number, read: ReadRecord) {
         emptyEnd = read(property, 8);
       }
     }
-    items.push({ id: entry, start: indicator, end: empty ? emptyEnd : end });
+    items.push({ id: entry, value, start: indicator, end: empty ? emptyEnd : end });
     entry = read(raw, 16);
   }
   const flags = read(id, 8);

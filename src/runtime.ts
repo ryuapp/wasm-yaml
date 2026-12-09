@@ -10,7 +10,7 @@ import { streamEvents, YAMLDocument } from "./parser.ts";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const recordSize = 28;
-const singleLineString = 13;
+export const singleLineString = 13;
 // Tag-wrapper byte 1, in the same order as $tag-names in parser.wat.
 const builtinNames = [
   "",
@@ -501,6 +501,113 @@ export interface PathReader {
   sequenceItems(id: number, through: number): readonly number[];
 }
 
+// The parser has validated each group and removed digit separators.
+function sexagesimalInteger(digits: string, bigint: boolean) {
+  const first = digits.indexOf(":");
+  // A nonzero leading group followed by 174 groups is at least 60^174.
+  // A leading group with 310 decimal digits also exceeds Number.MAX_VALUE.
+  if (!bigint && first > 309) return Infinity;
+  let groups = 1;
+  for (let i = first; i !== -1; i = digits.indexOf(":", i + 1)) {
+    groups++;
+    if (!bigint && groups > 174) return Infinity;
+  }
+
+  // Combine similarly sized integers instead of multiplying an ever-growing
+  // prefix by 60 for every group. Round only once, after the exact conversion.
+  let cursor = 0;
+  function read(count: number): bigint {
+    if (count <= 8) {
+      let value = 0n;
+      for (let i = 0; i < count; i++) {
+        const end = digits.indexOf(":", cursor);
+        value = value * 60n + BigInt(digits.slice(cursor, end === -1 ? digits.length : end));
+        cursor = end + 1;
+      }
+      return value;
+    }
+    const right = Math.floor(count / 2);
+    return read(count - right) * 60n ** BigInt(right) + read(right);
+  }
+  return read(groups);
+}
+
+function stringKey(key: unknown): string {
+  // oxlint-disable-next-line typescript/no-base-to-string -- Object mapping keys use JavaScript string coercion.
+  return String(key);
+}
+
+// Prefer the actual scalar key over a projected object property (e.g. null -> "").
+// Source edits and value reads must select the same entry regardless of key order.
+export function findMappingKey(
+  first: number,
+  read: ReturnType<typeof recordReader>,
+  name: string | number,
+  resolve: (id: number) => unknown,
+) {
+  let projected = 0;
+  for (let id = first; id; id = read(read(id, 16), 16)) {
+    const key = resolve(id);
+    if (key === name || (Number.isNaN(key) && Number.isNaN(name))) return id;
+    if (!projected && key !== undefined && typeof key !== "number" && typeof key !== "string") {
+      const property =
+        key === null
+          ? ""
+          : typeof key === "object" && !Array.isArray(key)
+            ? JSON.stringify(key)
+            : stringKey(key);
+      if (property === name) projected = id;
+    }
+  }
+  return projected;
+}
+
+type ReadRecord = ReturnType<typeof recordReader>;
+
+export function builtinTag(id: number, read: ReadRecord) {
+  while ((read(id) & 255) === 8) id = read(id, 12);
+  if ((read(id) & 255) === 10) return builtinNames[(read(id) >>> 8) & 255];
+}
+
+export function anchorDefinition(target: number, read: ReadRecord) {
+  let previous = target - 1;
+  while (previous && (read(previous) & 255) === 15) previous--;
+  return previous && (read(previous) & 255) === 10 && read(previous, 12) === target
+    ? previous
+    : target;
+}
+
+export function isMergeKey(
+  id: number,
+  read: ReadRecord,
+  content: (id: number, kind: number) => string,
+) {
+  while ((read(id) & 255) === 8) id = read(id, 12);
+  return (read(id) & 255) === 1 ? content(id, 1) === "<<" : builtinTag(id, read) === "merge";
+}
+
+// An ordered map is stored as a sequence. The sequence item owns the entry,
+// while its inner mapping owns the value. A bare key has an implicit null value.
+export function findOrderedEntry(
+  sequence: number,
+  name: string | number,
+  read: ReadRecord,
+  resolveEntry: (item: number) => { id: number; prefix?: string },
+  resolveKey: (key: number, prefix?: string) => unknown,
+  fail: (id: number, message: string) => never,
+) {
+  for (let item = read(sequence, 12); item; item = read(item, 16)) {
+    const entry = resolveEntry(item);
+    const mapping = (read(entry.id) & 255) === 5;
+    const key = mapping ? read(entry.id, 12) : item;
+    const value = mapping ? read(key, 16) : 0;
+    if (mapping && (!key || read(value, 16))) fail(item, "Expected one key per YAML ordered entry");
+    const resolved = resolveKey(key, entry.prefix);
+    if (resolved === name || (Number.isNaN(resolved) && Number.isNaN(name)))
+      return { item, entry, key, value };
+  }
+}
+
 export function materialize(
   read: ReturnType<typeof recordReader>,
   input: Uint8Array,
@@ -590,8 +697,7 @@ export function materialize(
     if (integer) {
       let magnitude;
       if (radix === 60) {
-        magnitude = 0n;
-        for (const digit of digits.split(":")) magnitude = magnitude * 60n + BigInt(digit);
+        magnitude = sexagesimalInteger(digits, bigint);
       } else {
         const prefix = radix === 16 ? "0x" : radix === 8 ? "0o" : radix === 2 ? "0b" : "";
         magnitude = BigInt(prefix + digits);
@@ -728,13 +834,6 @@ export function materialize(
       id = kind(id) === 9 ? read(id, 4) : child(id);
     }
     return id;
-  }
-
-  function isMergeKey(id: number) {
-    while (kind(id) === 8) id = child(id);
-    return kind(id) === 10
-      ? ((read(id) >>> 8) & 255) === 8
-      : kind(id) === 1 && contentOf(id, 1) === "<<";
   }
 
   type Mapping = Record<string, unknown> | Map<unknown, unknown>;
@@ -930,11 +1029,7 @@ export function materialize(
     // An anchor may be inside a tag wrapper. YAML 1.0 tags may also
     // inherit a namespace from an ancestor at the definition site.
     if (version !== "1.0") {
-      let previous = target - 1;
-      while (previous && kind(previous) === 15) previous--;
-      return {
-        id: previous && kind(previous) === 10 && child(previous) === target ? previous : target,
-      };
+      return { id: anchorDefinition(target, read) };
     }
     if (!definitions) {
       definitions = new Map();
@@ -1060,7 +1155,7 @@ export function materialize(
       for (let node = child(id); node;) {
         const keyId = node;
         node = next(node);
-        if (explicitKeys && isMergeKey(keyId)) {
+        if (explicitKeys && isMergeKey(keyId, read, contentOf)) {
           mergeInto(entries ?? object!, value(node, false, prefix), node);
           node = next(node);
           continue;
@@ -1176,34 +1271,27 @@ export function materialize(
     return node;
   }
 
-  function stringKey(key: unknown): string {
-    // oxlint-disable-next-line typescript/no-base-to-string -- Object mapping keys use JavaScript string coercion.
-    return String(key);
-  }
-
-  function propertyName(keyId: number, prefix?: string): string {
-    const key = value(keyId, false, prefix);
-    if (key === null) return "";
-    if (typeof key === "object") {
-      const json = !Array.isArray(key);
-      measureKeyProjection(key, keyId, json);
-      return json ? JSON.stringify(key) : String(key);
-    }
-    return stringKey(key);
-  }
-
-  function field(node: ReturnType<typeof dereference>, name: string, depth = 0): Ref | undefined {
+  function field(
+    node: ReturnType<typeof dereference>,
+    name: string | number,
+    depth = 0,
+  ): Ref | undefined {
     checkGraphDepth(node.id, depth, "YAML merge depth limit exceeded");
     if (node.tag !== 5 || node.explicit === tagUri.set)
       fail(node.id, "Merge sources must be YAML mappings");
     const sources: Ref[] = [];
-    for (let key = child(node.id); key;) {
-      const item = next(key);
+    const match = findMappingKey(child(node.id), read, name, (key) => {
       if (depth) chargeMerge(key);
-      if (merge && isMergeKey(key)) sources.push({ id: item, prefix: node.prefix });
-      else if (propertyName(key, node.prefix) === name) return { id: item, prefix: node.prefix };
-      key = next(item);
-    }
+      if (merge && isMergeKey(key, read, contentOf)) {
+        sources.push({ id: next(key), prefix: node.prefix });
+        return undefined;
+      }
+      const resolved = value(key, false, node.prefix);
+      if (resolved !== null && typeof resolved === "object")
+        measureKeyProjection(resolved, key, !Array.isArray(resolved));
+      return resolved;
+    });
+    if (match) return { id: next(match), prefix: node.prefix };
     for (const source of sources) {
       chargeMerge(source.id);
       const base = dereference(source);
@@ -1230,25 +1318,20 @@ export function materialize(
     const node = dereference(ref);
     if (node.explicit === tagUri.set) return undefined;
     if (node.explicit === tagUri.omap) {
-      let hit: Ref | undefined;
-      for (let item = child(node.id); item; item = next(item)) {
-        const entry = dereference({ id: item, prefix: node.prefix });
-        if (entry.tag === 5) {
-          const k = child(entry.id);
-          if (!k || next(next(k))) fail(item, "Expected one key per YAML ordered entry");
-          if (value(k, false, entry.prefix) === key) {
-            hit = { id: next(k), prefix: entry.prefix };
-            break;
-          }
-        } else if (value(item, false, node.prefix) === key) {
-          return i + 1 === selectedPath.length ? null : undefined;
-        }
-      }
+      const hit = findOrderedEntry(
+        node.id,
+        key,
+        read,
+        (id) => dereference({ id, prefix: node.prefix }),
+        (id, prefix) => value(id, false, prefix),
+        fail,
+      );
       if (!hit) return undefined;
-      ref = hit;
+      if (!hit.value) return i + 1 === selectedPath.length ? null : undefined;
+      ref = { id: hit.value, prefix: hit.entry.prefix };
       continue;
     }
-    if (node.tag === 5 && typeof key === "string") {
+    if (node.tag === 5) {
       const hit = field(node, key);
       if (!hit) return undefined;
       ref = hit;
