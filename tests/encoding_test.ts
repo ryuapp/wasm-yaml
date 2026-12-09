@@ -45,6 +45,24 @@ test("binary scalars handle complete groups, both padding lengths and empty inpu
   }
 });
 
+test("Base64 delegates to the typed array methods when available", () => {
+  class NativeBytes extends Uint8Array {}
+  const bytes = new NativeBytes([255, 254]);
+  const fromBase64 = rs.fn(() => bytes);
+  const toBase64 = rs.fn(() => "//4=");
+  Object.defineProperty(NativeBytes, "fromBase64", { value: fromBase64 });
+  Object.defineProperty(NativeBytes.prototype, "toBase64", { value: toBase64 });
+  rs.stubGlobal("Uint8Array", NativeBytes);
+  try {
+    expect(decodeBase64("//4=")).toBe(bytes);
+    expect(fromBase64).toHaveBeenCalledWith("//4=");
+    expect(encodeBase64(bytes)).toBe("//4=");
+    expect(toBase64).toHaveBeenCalledOnce();
+  } finally {
+    rs.unstubAllGlobals();
+  }
+});
+
 test("Base64 falls back when the native methods are unavailable", () => {
   class LegacyBytes extends Uint8Array {}
   Object.defineProperty(LegacyBytes, "fromBase64", { value: undefined });
