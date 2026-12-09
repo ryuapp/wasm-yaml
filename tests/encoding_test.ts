@@ -12,6 +12,25 @@ test("edge loader returns a compiled module with the parser exports", () => {
   ).toBeTruthy();
 });
 
+test("double quoted escapes combine only adjacent UTF-16 surrogate pairs", () => {
+  using yaml = new YAML();
+  const source = '{"\\uD83d\\uDe00":"a\\ud800\\udc00\\udbff\\udfffb"}';
+  expect(yaml.parse(source)).toStrictEqual(JSON.parse(source));
+  expect(yaml.parseDocument(source).getValue(["😀"])).toBe("a\u{10000}\u{10ffff}b");
+  for (const escape of [
+    "\\ud800",
+    "\\udc00\\ud800",
+    "\\ud800\\ud800",
+    "\\ud800\\u0000",
+    "\\ud800\\udcfz",
+    "\\ud800\\\\udc00",
+    "\\U0000d800\\udc00",
+    "\\ud800\\U0000dc00",
+  ]) {
+    expect(() => yaml.parse('"' + escape + '"')).toThrow(YAMLParseError);
+  }
+});
+
 test("binary scalars handle complete groups, both padding lengths and empty input", () => {
   using yaml = new YAML();
   for (const [bytes, expected] of [

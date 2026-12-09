@@ -100,6 +100,20 @@ test("legacy scalars support exact integers, timestamps, and merge keys", () => 
   });
 });
 
+test("sexagesimal integers round once and preserve exact bigint values across group boundaries", () => {
+  using yaml = new YAML({ version: "1.1" });
+  for (const n of [7, 8, 21, 173, 174, 4096]) {
+    const source = "1" + ":59".repeat(n);
+    const exact = 2n * 60n ** BigInt(n) - 1n;
+    expect(yaml.parse(source)).toBe(Number(exact));
+    expect(yaml.parse("-" + source, { integers: "bigint" })).toBe(-exact);
+  }
+  const leading = "1" + "0".repeat(309);
+  expect(yaml.parse(leading + ":01")).toBe(Infinity);
+  expect(yaml.parse(leading + ":01", { integers: "bigint" })).toBe(BigInt(leading) * 60n + 1n);
+  expect(yaml.parse("!!int -1" + ":0".repeat(64_000))).toBe(-Infinity);
+});
+
 test("YAML 1.0 headers and shorthand tags are exposed by the event and value APIs", () => {
   using yaml = new YAML();
   const input =

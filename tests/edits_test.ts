@@ -2,6 +2,78 @@ import { record, sequence } from "./parsed-value.ts";
 import { expect, test } from "@rstest/core";
 import { YAML } from "wasm-yaml";
 
+test("numeric mapping keys and their quoted spellings select distinct entries", () => {
+  using yaml = new YAML();
+  const doc = yaml.parseDocument('0x10: a\n"0x10": b\n"16": c\n');
+  expect(doc.get(16)?.value).toBe("a");
+  expect(doc.get("0x10")?.value).toBe("b");
+  expect(doc.get("16")?.value).toBe("c");
+  expect(doc.rangeAt([16])).toStrictEqual([6, 7]);
+  expect(doc.rangeAt(["0x10"])).toStrictEqual([16, 17]);
+  doc.get("0x10")!.comment = " quoted";
+  doc.set("0x10", "new").set(16, "number");
+  expect(doc.toString()).toBe('0x10: number\n"0x10": new # quoted\n"16": c\n');
+  doc.unset("0x10").unset(16);
+  expect(doc.toString()).toBe('"16": c\n');
+  doc.set(16, "added");
+  expect(doc.getValue([16])).toBe("added");
+  expect(doc.getValue(["16"])).toBe("c");
+});
+
+test("document paths resolve scalar tags, NaN and projected keys consistently", () => {
+  using yaml = new YAML();
+  const doc = yaml.parseDocument('rows: [{!!int "16": a, !!str 16: b, .nan: c, ~: d, True: e}]');
+  const row = doc.get(["rows", 0])!;
+  expect(row.get(16)?.value).toBe("a");
+  expect(row.get("16")?.value).toBe("b");
+  expect(row.get(NaN)?.value).toBe("c");
+  expect(row.get("")?.value).toBe("d");
+  expect(row.get("true")?.value).toBe("e");
+  row.set(16, "number").unset(NaN);
+  expect(doc.toString()).toBe('rows: [{!!int "16": number, !!str 16: b, ~: d, True: e}]');
+  const projected = yaml.parseDocument('~: first\n"": second\n');
+  expect(projected.get("")?.value).toBe("second");
+  projected.unset("");
+  expect(projected.toString()).toBe("~: first\n");
+  const alias = yaml.parseDocument("key: &k abc\n*k : old\n0x10: last\n");
+  expect(alias.get("abc")).toBeUndefined();
+  expect(alias.set(16, "new").toString()).toBe("key: &k abc\n*k : old\n0x10: new\n");
+});
+
+test("replacing tagged values retains comments and anchors in source order", () => {
+  using yaml = new YAML();
+  for (const [source, expected] of [
+    ["x: !!int # memo\n  1\n", "x: # memo\n  2\n"],
+    ["x: !!seq # memo\n- 1\n", "x: # memo\n  2\n"],
+    ["x: !!int # 注記\r\n  &a 1\r\n", "x: # 注記\r\n  &a 2\r\n"],
+    ["x: &a # memo\n  !!int 1\n", "x: &a # memo\n  2\n"],
+    ["x: !!str # memo\n  &a\n", "x: # memo\n  &a 2\n"],
+    ["x: &a # memo\n  !!str\n", "x: &a # memo\n  2\n"],
+  ]) {
+    const alias = source.includes("&a") ? "y: *a\n" : "";
+    const doc = yaml.parseDocument(source + alias);
+    doc.set("x", 2);
+    expect(doc.toString()).toBe(expected + alias);
+    if (alias) expect(doc.getValue(["y"])).toBe(2);
+  }
+  const doc = yaml.parseDocument("x: !!int &a # first\n  # second\n  1\n");
+  doc.get("x")!.value = 2;
+  expect(doc.toString()).toBe("x: &a # first\n  # second\n  2\n");
+});
+
+test("edited built-ins retain their types when the secondary tag handle is overridden", () => {
+  using yaml = new YAML();
+  const doc = yaml.parseDocument("%TAG !! !local-\n---\nx: 1\nkeep: !!int 2\n");
+  const x = new Uint8Array([97]);
+  const extra = { date: new Date(0), keys: new Set(["one"]) };
+  doc.set("x", x);
+  doc.set("extra", extra);
+  expect(doc.toString()).toContain('!<tag:yaml.org,2002:binary> "YQ=="');
+  expect(yaml.parse(doc.toString())).toStrictEqual({ x, keep: "2", extra });
+  const other = yaml.parseDocument("%TAG !app! !local-\n---\nx: 1\n");
+  expect(other.set("x", x).toString()).toContain('!!binary "YQ=="');
+});
+
 test("edited parsers have independent cursors and use offsets from their own source", () => {
   using yaml = new YAML();
   const original = yaml.parseDocument("a: 1\nb: 2 # keep\n");

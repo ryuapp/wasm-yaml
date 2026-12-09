@@ -284,6 +284,43 @@ test("plain scalar indicators and reserved directives follow their grammar", () 
   expect(yaml.parse("a: x,y")).toStrictEqual({ a: "x,y" });
 });
 
+test("tag shorthands and directive prefixes validate URI characters before expansion", () => {
+  using yaml = new YAML();
+  for (const source of [
+    "!x|y 1",
+    "!x<y 1",
+    "!x東 1",
+    "[!!bad^tag 1]",
+    "%TAG !e! !a%\n--- 1",
+    "%TAG !e! !a%FF\n--- 1",
+    "%TAG !e! !a%ED%A0%80\n--- 1",
+    "!x%F4%90%80%80 1",
+    "!x%E0%80%80 1",
+    "!x%C2x 1",
+    "%TAG !e! !a%4\n--- !e!1 1",
+    "%TAG !e! !a|\n--- !e!b 1",
+    "%TAG !e! ,bad\n--- 1",
+    "%TAG !e! tag:example.org,2026:\n--- !e!bad\\tag 1",
+  ]) {
+    expect(() => yaml.parse(source), source).toThrow(YAMLParseError);
+    expect(() => yaml.parseAll(source), source).toThrow(YAMLParseError);
+    expect(() => yaml.parseDocument(source), source).toThrow(YAMLParseError);
+    expect(() => yaml.parseEvents(source).toArray(), source).toThrow(YAMLParseError);
+  }
+  for (const [source, tag] of [
+    ["!x%7Cy 1", "!x|y"],
+    ["!x%E6%9D%B1 1", "!x東"],
+    ["!x%F0%9F%90%B6 1", "!x🐶"],
+    ["%TAG !e! !a%41\n--- !e!%21 1", "!aA!"],
+    ["%TAG !e! tag:example.org,2026:\n--- !e!a%2Cb 1", "tag:example.org,2026:a,b"],
+  ]) {
+    expect(yaml.parseEvents(source).find((event) => event.type === "scalar")).toHaveProperty(
+      "tag",
+      tag,
+    );
+  }
+});
+
 test("verbatim tags require a local tag name or a global URI", () => {
   using yaml = new YAML();
   for (const source of ["!<!> foo", "!<$:?> bar", "!<http://x/{a}> foo"]) {

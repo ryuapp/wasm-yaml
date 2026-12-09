@@ -1,6 +1,121 @@
 import { expect, test } from "@rstest/core";
 import { YAML } from "wasm-yaml";
 
+test("deletion preserves the preceding scalar across collection and line boundaries", () => {
+  using yaml = new YAML();
+  for (const newline of ["\n", "\r\n"]) {
+    for (const header of ["|+", ">+", "|2+", ">+2", "|", ">-"]) {
+      for (const gap of ["", "\n", "  \n\n", "\n# keep\n"]) {
+        for (const [source, path] of [
+          ["a: HEADER\n  text\nb: 2\nGAPc: 3\n", ["b"]],
+          ["- HEADER\n  text\n- 2\nGAP- 3\n", [1]],
+          ["a:\n  nested: HEADER\n    text\nb: 2\nGAPc: 3\n", ["b"]],
+        ] as const) {
+          const input = source
+            .replace("HEADER", header)
+            .replace("GAP", gap)
+            .replaceAll("\n", newline);
+          const doc = yaml.parseDocument(input);
+          const before = doc.getValue([path[0] === 1 ? 0 : "a"]);
+          const output = doc.unset(path).toString();
+          expect(yaml.parse(output)).toStrictEqual(
+            path[0] === 1 ? [before, 3] : { a: before, c: 3 },
+          );
+          if (gap.includes("#")) expect(output).toContain("# keep");
+        }
+      }
+    }
+  }
+});
+
+test("block style conversions account for blank lines outside the original token", () => {
+  using yaml = new YAML();
+  for (const style of ["literal", "folded"] as const) {
+    for (const value of ["\n", "\n\n", "a\n\n", "a\nb\n\n\n"]) {
+      for (const gap of ["\n", "\r\n\r\n", "  \n", "\n# keep\n"]) {
+        const doc = yaml.parseDocument(
+          "x: " + JSON.stringify(value) + " # inline\n" + gap + "b: 1\n",
+        );
+        doc.get("x")!.style = style;
+        expect(doc.get("x")!.style).toBe(style);
+        const output = doc.toString();
+        expect(output).toContain("# inline");
+        if (gap.includes("#")) expect(output).toContain("# keep");
+        expect(yaml.parse(output)).toStrictEqual({ x: value, b: 1 });
+      }
+    }
+  }
+  const tail = yaml.parseDocument('x: "a\\n\\n"\n  ');
+  tail.get("x")!.style = "literal";
+  expect(tail.getValue(["x"])).toBe("a\n\n");
+});
+
+test("ordered maps use keys for reading, editing, insertion and deletion", () => {
+  using yaml = new YAML();
+  for (const source of [
+    "!!omap [1: a, 0: b]",
+    "!!omap\n- 1: a\n- 0: b\n",
+    "&x !!omap [{1: a}, {0: b}]",
+  ]) {
+    const doc = yaml.parseDocument(source);
+    const expected = new Map<string | number, unknown>([
+      [1, "a"],
+      [0, "b"],
+    ]);
+    const verify = () => expect(yaml.parse(doc.toString())).toStrictEqual(expected);
+    expect(doc.get(0)!.value).toBe("b");
+    doc.get(0)!.value = "changed";
+    expected.set(0, "changed");
+    verify();
+    doc.set(["nested", "port"], 80);
+    expected.set("nested", { port: 80 });
+    verify();
+    doc.unset(["nested", "port"]);
+    expected.set("nested", {});
+    verify();
+    for (const key of [0, "nested", 1]) {
+      doc.unset(key);
+      expected.delete(key);
+      verify();
+    }
+  }
+  const bare = yaml.parseDocument("!!omap [name, .nan: old]");
+  expect(bare.get("name")!.value).toBeNull();
+  expect(bare.get("name")!.style).toBeUndefined();
+  expect(bare.rangeAt(["name"])).toStrictEqual([12, 12]);
+  bare.set("name", "demo").set(NaN, "new");
+  expect(bare.getValue([])).toStrictEqual(
+    new Map<string | number, string>([
+      ["name", "demo"],
+      [NaN, "new"],
+    ]),
+  );
+  for (const anchor of ["{name: old}", "name"]) {
+    const alias = yaml.parseDocument("base: &base " + anchor + "\nlist: !!omap [*base]\n");
+    alias.set(["list", "name"], "new");
+    expect(alias.getValue(["list", "name"])).toBe("new");
+    expect(alias.toString()).toContain("base: &base " + anchor);
+  }
+});
+
+test("legacy merge directives never shadow an editable literal key", () => {
+  using yaml = new YAML({ version: "1.1" });
+  for (const merge of ["<<", "!!merge <<", "&m <<"]) {
+    for (const literal of ['"<<"', "'<<'", "!!str <<"]) {
+      const base = merge + ": {a: 1}\n";
+      const doc = yaml.parseDocument(base + literal + ": old\n");
+      doc.get("<<")!.comment = " key";
+      doc.set("<<", "new");
+      expect(doc.toString()).toBe(base + literal + ": new # key\n");
+      expect(doc.getValue([])).toStrictEqual({ a: 1, "<<": "new" });
+      expect(doc.unset("<<").toString()).toBe(base);
+      expect(doc.get("<<")).toBeUndefined();
+      doc.set("<<", "added");
+      expect(doc.getValue([])).toStrictEqual({ a: 1, "<<": "added" });
+    }
+  }
+});
+
 test("replacing anchored settings preserves the anchor line, comments and alias value", () => {
   using yaml = new YAML();
   for (const eol of ["\n", "\r\n"]) {
