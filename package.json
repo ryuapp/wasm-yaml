@@ -1,6 +1,7 @@
 {
   "name": "wasm-yaml",
   "version": "0.0.1",
+  "license": "MIT-0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ryuapp/wasm-yaml.git"
