@@ -266,6 +266,8 @@ importers:
       wat2wasm:
         specifier: 'catalog:'
         version: wabt@aqua:WebAssembly/wabt@1.0.42
+    linkDirectory: false
+    publishDirectory: dist
 
   benchmarks:
     devDependencies:

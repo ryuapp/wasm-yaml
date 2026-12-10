@@ -1,9 +1,6 @@
 {
   "name": "wasm-yaml",
   "version": "0.1.0",
-  "files": [
-    "dist"
-  ],
   "type": "module",
   "imports": {
     "#platform": {
@@ -17,6 +14,10 @@
   "exports": {
     "types": "./dist/index.d.ts",
     "default": "./dist/index.js"
+  },
+  "publishConfig": {
+    "directory": "dist",
+    "linkDirectory": false
   },
   "scripts": {
     "bench": "pnpm build && bun benchmarks/parse.ts",

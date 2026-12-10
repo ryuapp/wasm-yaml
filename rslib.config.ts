@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { defineConfig } from "@rslib/core";
+import manifest from "./package.json" with { type: "json" };
 
 export default defineConfig({
   lib: [{ format: "esm", syntax: "es2024" }],
@@ -26,6 +27,23 @@ export default defineConfig({
       "node:module": "module node:module",
       "./parser.wasm?module": "module ./parser.wasm?module",
     },
-    copy: [{ from: "./src/parser.wasm", to: "parser.wasm" }],
+    copy: [
+      { from: "./src/parser.wasm", to: "parser.wasm" },
+      "README.md",
+      "LICENSE",
+      {
+        from: "package.json",
+        transform() {
+          const { name, version, type, engines, imports, exports } = manifest;
+          const files = ["*.js", "*.d.ts", "parser.wasm"];
+          return JSON.stringify(
+            { name, version, type, engines, imports, exports, files },
+            (_, value: unknown) =>
+              typeof value === "string" ? value.replace(/^\.\/dist\//, "./") : value,
+            2,
+          );
+        },
+      },
+    ],
   },
 });
