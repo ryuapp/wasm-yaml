@@ -15,7 +15,7 @@ test("serialized numbers recover their JS values across versions and schemas", (
   for (const version of ["1.0", "1.1", "1.2", "1.3-draft"] as const) {
     for (const schema of [undefined, "core", "json", "failsafe"] as const) {
       const source = stringify(numbers, { version, schema });
-      expect(yaml.parse(source, { schema })).toStrictEqual(numbers);
+      expect(yaml.parse(source, { version, schema })).toStrictEqual(numbers);
     }
   }
 });
@@ -39,10 +39,11 @@ test("YAML 1.2 is the default and the 1.3 draft is available by option", () => {
   expect(() => yaml.parse("yes", { version: "1.4" })).toThrow(TypeError);
 });
 
-test("a version directive applies only to its own document", () => {
+test("version directives preserve the configured parsing version", () => {
   using yaml = new YAML();
   const input = "%YAML 1.1\n--- yes\n...\n--- yes\n...\n%YAML 1.2\n--- yes\n";
-  expect(yaml.parseAll(input)).toStrictEqual([true, "yes", "yes"]);
+  expect(yaml.parseAll(input)).toStrictEqual(["yes", "yes", "yes"]);
+  expect(yaml.parseAll(input, { version: "1.1" })).toStrictEqual([true, true, true]);
   const docs = yaml
     .parseEvents(input)
     .filter((e) => e.type === "document-start")
@@ -52,7 +53,7 @@ test("a version directive applies only to its own document", () => {
     ["1.2", false],
     ["1.2", true],
   ]);
-  expect(yaml.parse("%YAML 1.3\n--- off", { version: "1.0" })).toBe("off");
+  expect(yaml.parse("%YAML 1.3\n--- off", { version: "1.0" })).toBe(false);
   expect(
     yaml.parseEvents("%YAML 1.3\n--- off").find((e) => e.type === "document-start")?.version,
   ).toBe("1.3-draft");
@@ -61,12 +62,12 @@ test("a version directive applies only to its own document", () => {
   expect(() => yaml.parse("%YAML 1.1\n%YAML 1.2\n--- false")).toThrow(YAMLParseError);
 });
 
-test("higher 1.x minor versions use YAML 1.2 for the declared document", () => {
+test("unknown 1.x minor versions retain fallback metadata and the configured schema", () => {
   using yaml = new YAML({ version: "1.1" });
   for (const minor of ["4", "10", "4294967297", "9".repeat(80)]) {
     const source = `%YAML 1.${minor}\n--- yes\n`;
-    expect(yaml.parse(source)).toBe("yes");
-    expect(yaml.parseAll(source + "...\n--- yes\n")).toStrictEqual(["yes", true]);
+    expect(yaml.parse(source)).toBe(true);
+    expect(yaml.parseAll(source + "...\n--- yes\n")).toStrictEqual([true, true]);
     expect(yaml.parseEvents(source).find((event) => event.type === "document-start")).toMatchObject(
       {
         version: "1.2",
@@ -115,7 +116,7 @@ test("sexagesimal integers round once and preserve exact bigint values across gr
 });
 
 test("YAML 1.0 headers and shorthand tags are exposed by the event and value APIs", () => {
-  using yaml = new YAML();
+  using yaml = new YAML({ version: "1.0" });
   const input =
     "--- %YAML:1.0\nquoted: !str yes\ncount: !int 010\n" +
     "root: !example.org,2002/^root\n  child: !^child value\n";
@@ -142,7 +143,7 @@ test("stringification preserves values when reading back a declared version", ()
   using yaml = new YAML();
   using legacy = new YAML({ version: "1.1" });
   const value = ["yes", new Date(0), 1e21];
-  expect(yaml.parse(legacy.stringify(value))).toStrictEqual(value);
+  expect(legacy.parse(legacy.stringify(value))).toStrictEqual(value);
   const source = stringify(["yes", 1e21], { version: "1.2" });
   expect(source).toMatch(/^%YAML 1\.2\n---\n/);
   expect(yaml.parse(source)).toStrictEqual(["yes", 1e21]);
@@ -181,7 +182,9 @@ test("legacy binary, set, ordered map, and pairs retain their types", () => {
   expect(generated.first).toBe(generated.second);
   expect(generated.date).toStrictEqual(new Date(0));
 
-  expect(yaml.parse("--- %YAML:1.0\n!set {key: null}")).toStrictEqual(new Set(["key"]));
+  expect(yaml.parse("--- %YAML:1.0\n!set {key: null}", { version: "1.0" })).toStrictEqual(
+    new Set(["key"]),
+  );
   for (const bad of [
     "!!binary 'not base64'",
     "!!set [key]",

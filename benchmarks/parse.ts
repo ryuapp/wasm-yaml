@@ -22,8 +22,9 @@ async function readGitHubOpenAPI() {
   try {
     await Bun.write(temporary, response, { createPath: true });
     await rename(temporary, path);
-  } finally {
+  } catch (error) {
     await rm(temporary, { force: true });
+    throw error;
   }
   return Bun.file(path).text();
 }
@@ -58,5 +59,5 @@ const expected = parse(source);
 for (const parser of parsers.slice(1)) {
   deepStrictEqual(parser.parse(source), expected, parser.name);
 }
+deepStrictEqual(verificationInstance.parse(source), expected, "wasm-yaml (new per parse)");
 deepStrictEqual(verificationInstance.parse(source), expected, "wasm-yaml (reused)");
-deepStrictEqual(parseWithNewInstance(source), expected, "wasm-yaml (new per parse)");

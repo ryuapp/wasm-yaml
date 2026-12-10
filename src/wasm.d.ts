@@ -3,6 +3,7 @@ declare module "*.wasm?module" {
   export default module;
 }
 
-declare module "#wasm" {
+declare module "#platform" {
   export function getParserModule(): WebAssembly.Module;
+  export const createWindowWorker: typeof import("./node-worker.ts").createWindowWorker | undefined;
 }

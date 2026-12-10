@@ -5,3 +5,5 @@ let compiled: WebAssembly.Module;
 export function getParserModule(): WebAssembly.Module {
   return (compiled ??= new WebAssembly.Module(decodeBase64(__PARSER_BASE64__)));
 }
+
+export const createWindowWorker = undefined;

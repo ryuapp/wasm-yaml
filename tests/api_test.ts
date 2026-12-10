@@ -82,7 +82,7 @@ test("UTF-8 input, BOM, malformed byte offset, and YAML directives", () => {
       byteOffset: 2,
     }),
   );
-  expect(yaml.parse("%YAML 1.1\n---\nfoo: yes")).toStrictEqual({ foo: true });
+  expect(yaml.parse("%YAML 1.1\n---\nfoo: yes")).toStrictEqual({ foo: "yes" });
 });
 
 test("different schemas resolve plain scalars", () => {

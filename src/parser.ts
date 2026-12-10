@@ -166,7 +166,7 @@ export class YAMLDocument {
     this.#source = sourceText;
     this.#comments = comments.reverse();
     const readText = createTextReader(buffer, scan.offsets, sourceText);
-    this.#events = () => streamEvents(root, read, bytes, readText);
+    this.#events = () => streamEvents(root, read, bytes, readText, this.#version);
     // Each immutable snapshot owns its index. Only record IDs up to the
     // furthest requested item are kept; values are still decoded on demand.
     let sequences: Map<number, number[]>;
@@ -187,7 +187,7 @@ export class YAMLDocument {
       },
     };
     const doc = read(root, 12);
-    const version = doc ? versionName(read(doc, 4) >>> 8) : this.#version;
+    const version = this.#version;
     const directives = doc ? read(doc, 20) : 0;
     function fail(id: number, message: string): never {
       throw new YAMLParseError(message, bytes, read(id, 4), version);
@@ -918,12 +918,12 @@ export function* streamEvents(
   read: ReadRecord,
   bytes: Uint8Array,
   readText: ReturnType<typeof createTextReader>,
+  version: YAMLVersion,
 ): Generator<ParseEvent, void> {
   yield { type: "stream-start" };
   let documentStart = 0;
   for (let doc = read(root, 12); doc; doc = read(doc, 16)) {
     const flags = read(doc, 4);
-    const version = versionName(flags >>> 8);
     const text = readText;
     const fail = (id: number, message: string): never => {
       throw new YAMLParseError(message, bytes, read(id, 4), version);
@@ -934,7 +934,7 @@ export function* streamEvents(
     yield {
       type: "document-start",
       explicit: Boolean(flags & 1),
-      version,
+      version: versionName(flags >>> 8),
       explicitVersion: Boolean(flags & 2),
       tagDirectives: new Map(handles),
       range: [documentStart, documentEnd],

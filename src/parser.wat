@@ -1,10 +1,11 @@
 (module
-  (memory (export "memory") 1)
+  ;; Keep arena offsets within the signed i32 range exposed to JavaScript.
+  (memory (export "memory") 1 32767)
   (global $pos (mut i32) (i32.const 0))
   (global $size (mut i32) (i32.const 0))
   (global $base (export "records") (mut i32) (i32.const 0))
   (global $tag-directives (export "tagDirectives") (mut i32) (i32.const 0))
-  (global $last-anchor (mut i32) (i32.const 0))
+  (global $last-anchor (export "lastAnchor") (mut i32) (i32.const 0))
   (global $count (export "recordCount") (mut i32) (i32.const 0))
   (global $last-block (mut i32) (i32.const 0))
   (global $last-flow-text (mut i32) (i32.const 0))
@@ -19,9 +20,11 @@
   (global $comment-head (export "commentHead") (mut i32) (i32.const 0))
   (global $comments (mut i32) (i32.const 0))
   (global $schema (mut i32) (i32.const 0))
-  (global $default-version (mut i32) (i32.const 12))
   (global $version (export "version") (mut i32) (i32.const 12))
-  (global $explicit-version (mut i32) (i32.const 0))
+  (global $declared-version (mut i32) (i32.const 0))
+  (global $continuation (mut i32) (i32.const 0))
+  (global $part-limit (mut i32) (i32.const 0))
+  (global $part-end (export "partEnd") (mut i32) (i32.const 0))
   (global $depth (mut i32) (i32.const 0))
 
   ;; Record ID 0 is the absent link. Each 28-byte record contains
@@ -110,12 +113,20 @@
       (then (i32.and (local.get $value) (i32.const 255)))
       (else (local.get $value))))
   (func $ensure (export "reserve") (param $bytes i32)
-    (local $pages i32)
-    (local.set $pages (i32.shr_u (i32.add (local.get $bytes) (i32.const 65535)) (i32.const 16)))
-    (if (i32.gt_u (local.get $pages) (memory.size))
+    (local $pages i32) (local $current i32) (local $needed i32) (local $step i32)
+    (local.set $pages (i32.add (i32.shr_u (local.get $bytes) (i32.const 16))
+      (i32.ne (i32.and (local.get $bytes) (i32.const 65535)) (i32.const 0))))
+    (local.set $current (memory.size))
+    (if (i32.le_u (local.get $pages) (local.get $current)) (then (return)))
+    (local.set $needed (i32.sub (local.get $pages) (local.get $current)))
+    ;; Double small memories, then grow by 256 pages (16 MiB) at a time.
+    (local.set $step (select (local.get $current) (i32.const 256)
+      (i32.lt_u (local.get $current) (i32.const 256))))
+    (if (i32.lt_u (local.get $needed) (local.get $step))
       (then
-        (if (i32.eq (memory.grow (i32.sub (local.get $pages) (memory.size))) (i32.const -1))
-          (then unreachable)))))
+        (if (i32.ne (memory.grow (local.get $step)) (i32.const -1)) (then (return)))))
+    ;; Large requests and failed speculative growth only need the requested pages.
+    (if (i32.eq (memory.grow (local.get $needed)) (i32.const -1)) (then unreachable)))
   ;; Index the difference between UTF-8 byte offsets and UTF-16 string offsets.
   ;; Each block of 32 bytes stores its preceding difference and a one-bit mask
   ;; for bytes to subtract. A four-byte character occupies two UTF-16 units,
@@ -536,9 +547,22 @@
     (i32.or (i32.eq (local.get $c) (i32.const 44))
       (i32.or (i32.eq (local.get $c) (i32.const 93)) (i32.eq (local.get $c) (i32.const 125)))))
   (func $hspace
-    (local $p i32)
+    (local $p i32) (local $lane v128) (local $mask i32)
     (local.set $p (global.get $pos))
     (block $done
+      (loop $blocks
+        (if (i32.le_u (i32.add (local.get $p) (i32.const 16)) (global.get $size))
+          (then
+            (local.set $lane (v128.load align=1 (local.get $p)))
+            (local.set $mask (i32.xor (i8x16.bitmask (v128.or
+              (i8x16.eq (local.get $lane) (i8x16.splat (i32.const 32)))
+              (i8x16.eq (local.get $lane) (i8x16.splat (i32.const 9))))) (i32.const 65535)))
+            (if (local.get $mask)
+              (then
+                (local.set $p (i32.add (local.get $p) (i32.ctz (local.get $mask))))
+                (br $done)))
+            (local.set $p (i32.add (local.get $p) (i32.const 16)))
+            (br $blocks))))
       (loop $more
         (br_if $done (i32.ge_u (local.get $p) (global.get $size)))
         (br_if $done (i32.eqz (call $space (i32.load8_u (local.get $p)))))
@@ -578,7 +602,9 @@
   (func $line-end
     (call $hspace)
     (call $comment)
+    (if (i32.eq (call $cur) (i32.const -1)) (then (return)))
     (if (i32.eqz (call $eol (call $cur))) (then (call $fail)))
+    (call $break)
     (call $lines))
   (func $column (result i32)
     (i32.sub (global.get $pos) (global.get $line-start)))
@@ -713,6 +739,7 @@
     unreachable)
   (func $plain (param $flow i32) (result i32)
     (local $end i32) (local $c i32) (local $p i32)
+    (local $lane v128) (local $mask i32)
     (local.set $end (global.get $pos))
     ;; In a modern block scalar only line breaks, comments and a mapping
     ;; separator can terminate plain text. Trim separation once at the end.
@@ -722,6 +749,21 @@
         (block $stop
           (loop $scan
             (br_if $stop (i32.ge_u (local.get $p) (global.get $size)))
+            ;; Locate candidates in parallel. A colon or hash still needs
+            ;; the surrounding separation checks below, including across lanes.
+            (if (i32.le_u (i32.add (local.get $p) (i32.const 16)) (global.get $size))
+              (then
+                (local.set $lane (v128.load align=1 (local.get $p)))
+                (local.set $mask (i8x16.bitmask (v128.or
+                  (v128.or (i8x16.eq (local.get $lane) (i8x16.splat (i32.const 10)))
+                           (i8x16.eq (local.get $lane) (i8x16.splat (i32.const 13))))
+                  (v128.or (i8x16.eq (local.get $lane) (i8x16.splat (i32.const 58)))
+                           (i8x16.eq (local.get $lane) (i8x16.splat (i32.const 35)))))))
+                (if (i32.eqz (local.get $mask))
+                  (then
+                    (local.set $p (i32.add (local.get $p) (i32.const 16)))
+                    (br $scan)))
+                (local.set $p (i32.add (local.get $p) (i32.ctz (local.get $mask))))))
             (local.set $c (i32.load8_u (local.get $p)))
             (br_if $stop (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.eq (local.get $c) (i32.const 13))))
             (if (i32.eq (local.get $c) (i32.const 58))
@@ -1037,8 +1079,11 @@
                 (br $compare)))))
         (local.set $id (call $field (local.get $id) (i32.const 20)))
         (br $anchors)))
-    (call $fail)
-    unreachable)
+    (if (i32.eqz (global.get $continuation)) (then (call $fail)))
+    ;; Keep the spelling for document-scoped resolution by the windowed consumer.
+    (local.set $id (call $new (i32.const 9) (i32.const 0) (local.get $start)))
+    (i32.store offset=20 (call $addr (local.get $id)) (global.get $pos))
+    (local.get $id))
   (func $enter
     (global.set $depth (i32.add (global.get $depth) (i32.const 1)))
     (if (i32.gt_u (global.get $depth) (i32.const 256)) (then (call $fail))))
@@ -1605,7 +1650,7 @@
       (br $next)))
     )
   (func $finish-scalars (param $root i32) (result i32)
-    (local $id i32) (local $meta i32) (local $start i32) (local $version i32) (local $saved i32)
+    (local $id i32) (local $meta i32) (local $start i32)
     (global.set $arena-end (call $addr (i32.add (global.get $count) (i32.const 1))))
     (block $done (loop $next
       (local.set $id (global.get $last-block))
@@ -1623,7 +1668,6 @@
       (br_if $done (i32.eqz (local.get $id)))
       (local.set $meta (call $addr (local.get $id)))
       (global.set $last-flow-text (i32.load offset=12 (local.get $meta)))
-      (local.set $version (i32.load offset=20 (local.get $meta)))
       (local.set $start (call $write-flow (local.get $meta)
         (i32.lt_u (i32.load offset=20 (local.get $meta)) (i32.const 12)) (global.get $arena-end)))
       (i32.store offset=12 (local.get $meta) (select (global.get $arena-end) (i32.const 0) (local.get $start)))
@@ -1632,12 +1676,10 @@
       ;; Folded plain text keeps its typed payload immediately after its cooked bytes.
       (if (i32.and (i32.ne (local.get $start) (i32.const 0)) (i32.eq (i32.load8_u (local.get $meta)) (i32.const 1))) (then
         (call $new-payload (local.get $start))
-        (local.set $saved (global.get $version)) (global.set $version (local.get $version))
         (i32.store (local.get $start) (call $classify (local.get $start) (i32.load offset=12 (local.get $meta)) (local.get $start)))
         (if (i32.ge_u (i32.load (local.get $start)) (i32.const 24)) (then
           (call $write-number (local.get $start) (i32.load offset=12 (local.get $meta)) (local.get $start)
-            (i32.eq (i32.load (local.get $start)) (i32.const 24)))))
-        (global.set $version (local.get $saved))))
+            (i32.eq (i32.load (local.get $start)) (i32.const 24)))))))
       (br $next)))
     (if (global.get $legacy-numbers) (then (call $finish-numbers)))
     (if (global.get $last-tag) (then (call $finish-tags)))
@@ -1715,7 +1757,7 @@
     (local.get $node))
   (func $block (param $indent i32) (param $parent i32) (param $indentless i32) (result i32)
     (local $root i32) (local $key i32) (local $start i32) (local $saved-count i32)
-    (local $saved-flow-text i32)
+    (local $saved-flow-text i32) (local $stop-at i32)
     (local $saved-tag i32)
     (local $saved-comments i32) (local $saved-comment-head i32) (local $saved-line i32) (local $saved-anchor i32)
     (local $is-explicit i32) (local $value i32) (local $kind i32) (local $colon-end i32)
@@ -1787,6 +1829,8 @@
                 (else (call $line-end)))
               (br $done)))))
       (local.set $root (call $new (i32.const 5) (local.get $start) (i32.const 0)))
+      (local.set $stop-at (select (global.get $part-limit) (i32.const -1)
+        (i32.and (i32.eq (global.get $depth) (i32.const 1)) (i32.ne (global.get $part-limit) (i32.const 0)))))
       (block $end
         (loop $items
           (call $indentation (local.get $start))
@@ -1814,6 +1858,14 @@
           (br_if $end (call $boundary))
           (br_if $end (i32.ne (call $column) (local.get $indent)))
           (br_if $end (call $dash))
+          ;; Keep enough lookahead to distinguish a document marker from a key.
+          (if (i32.ge_u (global.get $pos) (local.get $stop-at))
+            (then (if (i32.ge_u (i32.sub (global.get $size) (global.get $pos)) (i32.const 4))
+              (then
+                (global.set $part-end (i32.sub (global.get $pos) (call $column)))
+                (global.set $pos (global.get $part-end))
+                (global.set $size (global.get $pos))
+                (br $end)))))
           (local.set $start (global.get $pos))
           (local.set $is-explicit (call $question))
           (if (i32.eqz (local.get $is-explicit))
@@ -1836,7 +1888,7 @@
       (i32.eq (call $raw-byte (i32.add (local.get $p) (i32.const 4))) (i32.const 76))))
   (func $yaml-version
     (local $minor i32) (local $digit i32)
-    (if (global.get $explicit-version) (then (call $fail)))
+    (if (global.get $declared-version) (then (call $fail)))
     (if (i32.or (i32.lt_u (i32.sub (global.get $size) (global.get $pos)) (i32.const 3))
                 (i32.ne (call $cur) (i32.const 49)))
       (then (call $fail)))
@@ -1852,9 +1904,8 @@
       (call $step)
       (local.set $digit (i32.sub (call $cur) (i32.const 48)))
       (br_if $digits (i32.le_u (local.get $digit) (i32.const 9))))
-    (global.set $version (select (i32.add (local.get $minor) (i32.const 10)) (i32.const 12)
+    (global.set $declared-version (select (i32.add (local.get $minor) (i32.const 10)) (i32.const 12)
       (i32.le_u (local.get $minor) (i32.const 3))))
-    (global.set $explicit-version (i32.const 1))
     (if (i32.eqz (call $sep (call $cur))) (then (call $fail))))
   (func $legacy-version-header
     (if (i32.and (call $eq (i32.const 37))
@@ -1918,7 +1969,6 @@
     (global.set $last-flow-text (i32.const 0))
     (global.set $last-block (i32.const 0))
     (global.set $size (local.get $size))
-    (global.set $version (global.get $default-version))
     (global.set $pos (i32.const 0))
     (global.set $count (i32.const 0))
     (global.set $depth (i32.const 0))
@@ -1948,8 +1998,7 @@
     (local $marked i32) (local $ended i32) (local $document i32)
     (local $start i32) (local $end i32) (local $range i32)
     (local.set $start (global.get $pos))
-    (global.set $version (global.get $default-version))
-    (global.set $explicit-version (i32.const 0))
+    (global.set $declared-version (i32.const 0))
     (global.set $tag-directives (i32.const 0))
     (global.set $last-anchor (i32.const 0))
     (if (call $eq (i32.const 37)) (then (call $directives)))
@@ -1982,7 +2031,8 @@
           (then (call $fail)))))
     (local.set $document (call $new (i32.const 13)
       (i32.or (local.get $marked)
-        (i32.or (i32.shl (global.get $version) (i32.const 8)) (i32.shl (global.get $explicit-version) (i32.const 1))))
+        (i32.or (i32.shl (select (global.get $declared-version) (global.get $version) (global.get $declared-version)) (i32.const 8))
+          (select (i32.const 2) (i32.const 0) (global.get $declared-version))))
       (local.get $ended)))
     (call $append (local.get $document) (local.get $root))
     (if (global.get $capture)
@@ -1991,8 +2041,11 @@
         (call $append (local.get $document) (local.get $range))))
     (i32.store offset=20 (call $addr (local.get $document)) (global.get $tag-directives))
     (local.get $document))
+  (func (export "setPartLimit") (param $n i32) (param $continuation i32)
+    (global.set $continuation (local.get $continuation))
+    (global.set $part-end (i32.const 0)) (global.set $part-limit (local.get $n)))
   (func $parse (export "parse") (param $size i32) (param $selected-schema i32) (param $baseline i32) (result i32)
-    (global.set $default-version (select (local.get $baseline) (i32.const 12) (local.get $baseline)))
+    (global.set $version (select (local.get $baseline) (i32.const 12) (local.get $baseline)))
     (global.set $schema (local.get $selected-schema))
     (global.set $capture (i32.const 0))
     (call $begin (local.get $size))
@@ -2001,7 +2054,7 @@
       (else (call $document (i32.const 0))))))
   (func (export "parseStream") (param $size i32) (param $selected-schema i32) (param $metadata i32) (param $baseline i32) (result i32)
     (local $stream i32)
-    (global.set $default-version (select (local.get $baseline) (i32.const 12) (local.get $baseline)))
+    (global.set $version (select (local.get $baseline) (i32.const 12) (local.get $baseline)))
     (global.set $schema (local.get $selected-schema))
     (global.set $capture (local.get $metadata))
     (call $begin (local.get $size))

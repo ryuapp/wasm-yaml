@@ -10,7 +10,7 @@ export interface ScalarTag {
 }
 
 export interface ParseOptions {
-  /** Version for documents without a declaration. Defaults to "1.2". */
+  /** Parsing version. Defaults to "1.2" regardless of the %YAML directive. */
   version?: YAMLVersion;
   /** Scalar resolution schema. Defaults to the version’s schema. */
   schema?: Schema;

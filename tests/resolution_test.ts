@@ -19,12 +19,31 @@ test("invalid runtime options produce actionable errors", () => {
     expect(() => yaml.parse("x", options)).toThrow(message);
   // @ts-expect-error Exercise runtime validation of a non-text input.
   expect(() => yaml.parse(5)).toThrow(/string or Uint8Array/);
-  expect(() => yaml.parse(new Uint8Array(64 * 1024 * 1024 + 1))).toThrow(/64 MiB/);
+  expect(() => yaml.parse(new Uint8Array(256 * 1024 * 1024 + 1))).toThrow(/256 MiB/);
+  expect(() => yaml.parse("雪".repeat(Math.ceil((256 * 1024 * 1024) / 3)))).toThrow(/256 MiB/);
+  expect(yaml.parse("松: 🍣")).toStrictEqual({ 松: "🍣" });
   yaml[Symbol.dispose]();
   expect(() => yaml.parseEvents("")).toThrow(/disposed/);
   expect(() => yaml.parseDocument("")).toThrow(/disposed/);
   expect(() => yaml.parseAllDocuments("")).toThrow(/disposed/);
   expect(parseOptions().version).toBe("1.2");
+});
+
+test("parser memory grows in bounded steps and rejects oversized reservations", () => {
+  const parser = createParserInstance();
+  const page = 65_536;
+  expect(parser.memory.buffer.byteLength).toBe(page);
+  parser.reserve(page);
+  expect(parser.memory.buffer.byteLength).toBe(page);
+  parser.reserve(page + 1);
+  expect(parser.memory.buffer.byteLength).toBe(2 * page);
+  parser.reserve(2 * page + 1);
+  expect(parser.memory.buffer.byteLength).toBe(4 * page);
+  parser.reserve(300 * page);
+  expect(parser.memory.buffer.byteLength).toBe(300 * page);
+  parser.reserve(300 * page + 1);
+  expect(parser.memory.buffer.byteLength).toBe(556 * page);
+  expect(() => parser.reserve(0xffffffff)).toThrow(WebAssembly.RuntimeError);
 });
 
 test("non-Wasm errors raised by the scan backend keep their identity", () => {

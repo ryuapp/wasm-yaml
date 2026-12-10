@@ -40,11 +40,11 @@ test("resolved flow scalar values survive a parser reuse and preserve escaped wh
   ]);
 });
 
-test("resolved block values survive parser reuse and keep each stream document's version", () => {
+test("resolved block values survive parser reuse and use the configured version across a stream", () => {
   using yaml = new YAML();
   const source =
     "%YAML 1.1\n---\n>2-\n  first\u0085  second\n...\n%YAML 1.2\n---\n|2+\n  雪\u0085日\n\n";
-  const values = ["first second", "雪\u0085日\n\n"];
+  const values = ["first\u0085  second", "雪\u0085日\n\n"];
   const events = yaml.parseEvents(source);
   const docs = yaml.parseAllDocuments(source);
   expect(yaml.parseAll(source)).toStrictEqual(values);

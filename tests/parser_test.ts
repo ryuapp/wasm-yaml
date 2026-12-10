@@ -2,6 +2,19 @@ import { record, sequence } from "./parsed-value.ts";
 import { expect, test } from "@rstest/core";
 import { YAML, YAMLParseError } from "wasm-yaml";
 
+test("plain scalars and separation survive every SIMD lane boundary", () => {
+  using yaml = new YAML();
+  for (let n = 1; n <= 33; n++) {
+    const key = "k".repeat(n);
+    const gap = " ".repeat(n);
+    const value = "x".repeat(n) + ":a#b東京🍣";
+    const source = `${key}:${gap}${value}\t# comment\r\nnext: ok\n`;
+    expect(yaml.parse(source)).toStrictEqual({ [key]: value, next: "ok" });
+    expect(yaml.parse(`root:\n${gap}${key}: ${value}`)).toStrictEqual({ root: { [key]: value } });
+    expect(yaml.parse(key)).toBe(key);
+  }
+});
+
 test("document APIs separate stream selection from path edits", () => {
   const yaml = new YAML();
   const source =
@@ -16,7 +29,7 @@ test("document APIs separate stream selection from path edits", () => {
   expect(docs.length).toBe(2);
   expect(docs.map((doc) => doc.toString()).join("")).toBe(source);
   expect(docs[0].getValue(["name"])).toBe("---");
-  expect(docs[1].getValue(["flag"])).toBe(true);
+  expect(docs[1].getValue(["flag"])).toBe("yes");
   const range = docs[1].rangeAt(["flag"])!;
   expect(
     new TextDecoder().decode(new TextEncoder().encode(docs[1].toString()).subarray(...range)),
@@ -65,12 +78,12 @@ test("get reads typed values from the selected document without consuming events
   expect(parser.getValue(["server", "ports", 0])).toBe(90);
 });
 
-test("get honors document versions and declared tag handles", () => {
+test("get uses the configured version and honors declared tag handles", () => {
   using yaml = new YAML();
   const parser = yaml.parseDocument(
     "%YAML 1.1\n%TAG !t! tag:yaml.org,2002:\n---\na: yes\nb: !t!str 80\n",
   );
-  expect(parser.getValue(["a"])).toBe(true);
+  expect(parser.getValue(["a"])).toBe("yes");
   expect(parser.getValue(["b"])).toBe("80");
 });
 
