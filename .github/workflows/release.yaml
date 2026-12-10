@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   publish:
-    name: Publish to npm
+    name: Stage for npm publication
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -21,5 +21,5 @@ jobs:
       - uses: $/.github/actions/setup
       - run: pnpm build
       - run: pnpm pack --pack-destination "$RUNNER_TEMP"
-      - name: Publish wasm-yaml
-        run: pnpm publish "$RUNNER_TEMP"/wasm-yaml-*.tgz --provenance
+      - name: Stage wasm-yaml
+        run: pnpm stage publish "$RUNNER_TEMP"/wasm-yaml-*.tgz --provenance
