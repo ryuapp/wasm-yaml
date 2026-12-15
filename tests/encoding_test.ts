@@ -1,16 +1,6 @@
 import { expect, test, rs } from "@rstest/core";
-import { decodeBase64, encodeBase64 } from "../src/base64.ts";
-import { getParserModule } from "../src/edge.ts";
+import { encodeBase64 } from "../src/base64.ts";
 import { YAML, YAMLParseError, YAMLWarning } from "wasm-yaml";
-
-rs.mock("../src/parser.wasm?module", () => ({
-  default: new WebAssembly.Module(process.getBuiltinModule("fs").readFileSync("src/parser.wasm")),
-}));
-test("edge loader returns a compiled module with the parser exports", () => {
-  expect(
-    WebAssembly.Module.exports(getParserModule()).some((e) => e.name === "parse"),
-  ).toBeTruthy();
-});
 
 test("double quoted escapes combine only adjacent UTF-16 surrogate pairs", () => {
   using yaml = new YAML();
@@ -45,17 +35,13 @@ test("binary scalars handle complete groups, both padding lengths and empty inpu
   }
 });
 
-test("Base64 delegates to the typed array methods when available", () => {
+test("Base64 delegates to the typed array method when available", () => {
   class NativeBytes extends Uint8Array {}
   const bytes = new NativeBytes([255, 254]);
-  const fromBase64 = rs.fn(() => bytes);
   const toBase64 = rs.fn(() => "//4=");
-  Object.defineProperty(NativeBytes, "fromBase64", { value: fromBase64 });
   Object.defineProperty(NativeBytes.prototype, "toBase64", { value: toBase64 });
   rs.stubGlobal("Uint8Array", NativeBytes);
   try {
-    expect(decodeBase64("//4=")).toBe(bytes);
-    expect(fromBase64).toHaveBeenCalledWith("//4=");
     expect(encodeBase64(bytes)).toBe("//4=");
     expect(toBase64).toHaveBeenCalledOnce();
   } finally {
@@ -63,16 +49,14 @@ test("Base64 delegates to the typed array methods when available", () => {
   }
 });
 
-test("Base64 falls back when the native methods are unavailable", () => {
+test("Base64 falls back when the native method is unavailable", () => {
   class LegacyBytes extends Uint8Array {}
-  Object.defineProperty(LegacyBytes, "fromBase64", { value: undefined });
   Object.defineProperty(LegacyBytes.prototype, "toBase64", { value: undefined });
   rs.stubGlobal("Uint8Array", LegacyBytes);
   try {
     const bytes = new Uint8Array(8193).fill(255);
     const expected = Buffer.from(bytes).toString("base64");
     expect(encodeBase64(bytes)).toBe(expected);
-    expect(decodeBase64(expected)).toStrictEqual(bytes);
   } finally {
     rs.unstubAllGlobals();
   }

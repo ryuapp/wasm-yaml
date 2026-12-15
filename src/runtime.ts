@@ -1,5 +1,5 @@
 import type { ParseOptions, ScalarTag, Schema, StringifyOptions, YAMLVersion } from "./types.ts";
-import { createWindowWorker, getParserModule } from "#platform";
+import { createWindowWorker, parserModule } from "#platform";
 import type { WindowWorker } from "./node-worker.ts";
 import { encodeBase64 } from "./base64.ts";
 import { scalarText } from "./scalar-text.ts";
@@ -153,7 +153,7 @@ export function effectiveSchema(schema: Schema | undefined, version: YAMLVersion
 }
 
 export function createParserInstance() {
-  return new WebAssembly.Instance(getParserModule()).exports as ParserExports;
+  return new WebAssembly.Instance(parserModule).exports as ParserExports;
 }
 
 // YAML 1.2.2 §5.2 orders UTF-32 signatures before the overlapping UTF-16 ones.

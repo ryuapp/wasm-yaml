@@ -4,11 +4,12 @@ import {
   receiveMessageOnPort,
   type MessagePort,
 } from "node:worker_threads";
-import { getParserModule } from "./inline.ts";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
 
-export { getParserModule };
+import { parserModule } from "./source.js";
+
+export { parserModule };
 
 export interface WindowScan {
   bytes: Uint8Array<ArrayBuffer>;
@@ -60,7 +61,7 @@ function observeFailure(worker: Worker, status: Int32Array<SharedArrayBuffer>) {
 export function createWindowWorker(): WindowWorker {
   const { port1: results, port2 } = new MessageChannel();
   const status = new Int32Array(new SharedArrayBuffer(4));
-  const workerData: WorkerInit = { results: port2, status, module: getParserModule() };
+  const workerData: WorkerInit = { results: port2, status, module: parserModule };
   const worker = new Worker(join(dir, "scan-worker.js"), {
     workerData,
     transferList: [port2],

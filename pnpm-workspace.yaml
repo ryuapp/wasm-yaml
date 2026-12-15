@@ -14,6 +14,7 @@ catalog:
   oxlint: 1.96.0
   tsrs: 7.1.0-rc.1
   typescript: 7.0.2
+  vite: 8.4.2
   wasm-opt: aqua:WebAssembly/binaryen@version_133
   wat2wasm: aqua:WebAssembly/wabt@1.0.42
   yaml: 3.0.0-2

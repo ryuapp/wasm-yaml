@@ -1,7 +1,6 @@
 import { expect, rs, test } from "@rstest/core";
 import { EventEmitter } from "node:events";
 import { createWindowWorker } from "../src/node-worker.ts";
-import { createWindowWorker as browserWorker } from "../src/inline.ts";
 
 const state = rs.hoisted(() => ({ current: undefined as EventEmitter | undefined }));
 rs.mock("node:worker_threads", () => {
@@ -22,7 +21,6 @@ rs.mock("node:worker_threads", () => {
   };
 });
 test("worker errors and timeouts leave the next scan available for a synchronous retry", () => {
-  expect(browserWorker).toBeUndefined();
   const lane = createWindowWorker();
   try {
     const input = new TextEncoder().encode("a: 1");

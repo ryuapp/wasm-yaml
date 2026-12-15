@@ -9,11 +9,8 @@
   "type": "module",
   "imports": {
     "#platform": {
-      "workerd": "./dist/edge.js",
-      "edge-light": "./dist/edge.js",
-      "browser": "./dist/inline.js",
       "node": "./dist/node-worker.js",
-      "default": "./dist/inline.js"
+      "default": "./dist/source.js"
     }
   },
   "exports": {
@@ -25,7 +22,7 @@
     "linkDirectory": false
   },
   "scripts": {
-    "bench": "pnpm build && bun benchmarks/parse.ts",
+    "bench": "pnpm build && vite build benchmarks && bun benchmarks/dist/parse.js",
     "build": "wat2wasm src/parser.wat -o src/parser.wasm && wasm-opt -O4 --enable-simd --enable-bulk-memory src/parser.wasm -o src/parser.wasm && rslib build && tsc -p tsconfig.build.json --emitDeclarationOnly",
     "test:setup": "node scripts/fetch-yaml-suite.ts",
     "test": "pnpm build && rstest run",
@@ -44,11 +41,12 @@
     "oxlint": "catalog:",
     "tsrs": "catalog:",
     "typescript": "catalog:",
+    "vite": "catalog:",
     "wasm-opt": "catalog:",
     "wat2wasm": "catalog:"
   },
   "engines": {
-    "node": ">=24"
+    "node": ">=24.5.0"
   },
   "packageManager": "pnpm@12.26.0"
 }

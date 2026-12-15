@@ -149,11 +149,18 @@ test("a resolver can parse another large mapping on the same instance", () => {
   expect(value.tail).toBe("end");
 });
 
-test("browser resolution parses a large mapping without shared memory or a worker", () => {
+test("default resolution parses a large mapping without shared memory or a worker", () => {
   const code = `
     import assert from "node:assert/strict";
-    import { YAML } from "wasm-yaml";
-    assert.ok(import.meta.resolve("#platform").endsWith("/inline.js"));
+    import { registerHooks } from "node:module";
+    registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === "#platform") return next(specifier, { ...context, conditions: ["import"] });
+        return next(specifier, context);
+      }
+    });
+    const { YAML } = await import("wasm-yaml");
+    assert.ok(import.meta.resolve("#platform").endsWith("/source.js"));
     globalThis.Worker = globalThis.Atomics = globalThis.SharedArrayBuffer = undefined;
     const gap = "#" + " ".repeat(4 * 1024 ** 2) + "\\n";
     const bytes = new TextEncoder().encode("a: &first {x: 1}\\n" + gap + "b: 2\\n" + gap + "c: *first\\n");
@@ -162,7 +169,5 @@ test("browser resolution parses a large mapping without shared memory or a worke
     assert.equal(result.a, result.c);
     assert.equal(result.b, 2);
   `;
-  expect(() =>
-    execFileSync(process.execPath, ["--conditions=browser", "--input-type=module", "-e", code]),
-  ).not.toThrow();
+  expect(() => execFileSync(process.execPath, ["--input-type=module", "-e", code])).not.toThrow();
 });

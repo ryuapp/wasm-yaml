@@ -10,7 +10,7 @@ import { parse } from "yaml";
 const githubRevision = "b92256ce46b5b43d8b43e016c9a8158167a23b0a";
 
 async function readGitHubOpenAPI() {
-  const path = join(import.meta.dir, ".cache", `github-${githubRevision}.yaml`);
+  const path = join(import.meta.dir, "../.cache", `github-${githubRevision}.yaml`);
   const cached = Bun.file(path);
   if (await cached.exists()) return cached.text();
 

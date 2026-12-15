@@ -1,5 +1,3 @@
-import { decodeBase64 } from "../src/base64.ts";
-
 // The upstream JSON fixtures express these explicit YAML types using JSON values.
 export function suiteValue(id: string, expected: unknown): unknown {
   switch (id) {
@@ -22,8 +20,8 @@ export function suiteValue(id: string, expected: unknown): unknown {
         throw new TypeError("Expected binary strings");
       return {
         ...expected,
-        canonical: decodeBase64(expected.canonical),
-        generic: decodeBase64(expected.generic),
+        canonical: Uint8Array.from(Buffer.from(expected.canonical, "base64")),
+        generic: Uint8Array.from(Buffer.from(expected.generic, "base64")),
       };
     }
     default:
