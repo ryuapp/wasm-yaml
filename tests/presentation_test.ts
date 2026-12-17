@@ -76,6 +76,51 @@ test("comments on sequences, flow entries, nested collections and empty values",
   expect(legacyRoot.commentBefore).toBe("a\nb");
 });
 
+test("string replacements retain quotes, comments and anchors", () => {
+  using yaml = new YAML();
+  const doc = yaml.parseDocument("host: &base 'dev' # host\ncopy: *base\nlabel: \"test\"\n");
+  doc.set("host", "it's prod");
+  const label = doc.get("label")!;
+  label.value = 'say "hi"';
+  expect(label.style).toBe("double");
+  expect(doc.toString()).toBe(
+    `host: &base 'it''s prod' # host\ncopy: *base\nlabel: "say \\"hi\\""\n`,
+  );
+  expect(doc.get("copy")!.value).toBe("it's prod");
+  const flow = yaml.parseDocument(`['one', "two"]`);
+  flow.set(0, "").set(1, 42);
+  expect(flow.toString()).toBe("['', 42]");
+});
+
+test("replacements use the most recent style before flushing", () => {
+  using yaml = new YAML();
+  const doc = yaml.parseDocument("'old'");
+  const root = doc.get([])!;
+  root.value = "first";
+  expect(root.style).toBe("single");
+  root.value = "second";
+  expect(root.style).toBe("single");
+  root.style = "double";
+  root.value = "third";
+  expect(doc.toString()).toBe('"third"');
+  root.value = 42;
+  root.value = "new";
+  expect(doc.toString()).toBe("new");
+});
+
+test("single quotes retain line breaks when folding is lossless", () => {
+  using yaml = new YAML();
+  for (const source of ["'old'", "key: 'old'\r\n"]) {
+    const path = source.startsWith("key") ? ["key"] : [];
+    for (const value of ["a\nb", "a\n\nb", "a\n b", "a \nb", "a\0b"]) {
+      const doc = yaml.parseDocument(source);
+      doc.set(path, value);
+      expect(doc.get(path)!.style).toBe(/[ \0]/.test(value) ? "double" : "single");
+      expect(yaml.parseDocument(doc.toString()).getValue(path)).toBe(value);
+    }
+  }
+});
+
 test("node style edits preserve values, comments and anchors", () => {
   using yaml = new YAML();
   const doc = yaml.parseDocument("name: &name 'demo'  # old\ncopy: *name\n");

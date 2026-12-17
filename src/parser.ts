@@ -455,10 +455,15 @@ export class YAMLDocument {
             typeof value === "boolean" ||
             typeof value === "string")
         ) {
-          const edit = setEdit(loc, path, value)!;
-          doc.#edits.set(`${loc.id}:value`, {
+          const key = `${loc.id}:value`;
+          const edit = setEdit(loc, path, value, doc.#edits.get(key)?.style)!;
+          doc.#edits.set(key, {
             edit,
-            style: edit.text.startsWith('"') ? "double" : "plain",
+            style: edit.text.startsWith('"')
+              ? "double"
+              : edit.text.startsWith("'")
+                ? "single"
+                : "plain",
             value: typeof value === "string" ? value.toWellFormed() : value,
           });
         } else {
@@ -496,7 +501,7 @@ export class YAMLDocument {
             let text: string | undefined;
             if (style === "double") text = quote(value);
             else if (style === "single" && !/[\p{Cc}\u2028\u2029]/u.test(value))
-              text = "'" + value.replaceAll("'", "''") + "'";
+              text = singleQuote(value);
             else if (style === "plain" && stringifyFragment(value, loc.version) === value)
               text = value;
             if (text !== undefined) {
@@ -675,7 +680,7 @@ function scalarStyleEdit(
     if (style === "double") text = quote(value);
     else if (style === "plain" || style === "single") {
       text = value.replace(/\n+/g, (breaks) => newline.repeat(breaks.length + 1) + indent);
-      if (style === "single") text = "'" + text.replace(/'/g, "''") + "'";
+      if (style === "single") text = singleQuote(text);
     } else throw new TypeError("Unknown YAML scalar style");
     if (kind === 6) text += suffix + (lines.breakBefore(end) ? newline : "");
   }
@@ -687,10 +692,35 @@ function scalarStyle(kind: number, first: number): Scalar["style"] {
   return kind === 3 ? "double" : kind === 2 ? "single" : "plain";
 }
 
+function singleQuote(value: string) {
+  return "'" + value.replaceAll("'", "''") + "'";
+}
+
+function quotedReplacement(
+  value: string,
+  style: Scalar["style"],
+  loc: Location,
+  lines: SourceLines,
+) {
+  if (style === "double") return quote(value);
+  if (style !== "single") return;
+  // Single quotes cannot escape control characters or whitespace lost to line folding.
+  if (/(?![\t\n])\p{Cc}|[\u2028\u2029\ufffe\uffff]|[ \t]\n|\n[ \t]/u.test(value))
+    return quote(value);
+  if (value.includes("\n")) {
+    const entry = entryStart(loc);
+    const newline = lines.newline(lines.start(entry));
+    const indent = " ".repeat(2 + (loc.parent ? entry - lines.start(entry) : 0));
+    value = value.replace(/\n+/g, (breaks) => newline.repeat(breaks.length + 1) + indent);
+  }
+  return singleQuote(value.toWellFormed());
+}
+
 function setEdit(
   loc: Location,
   path: readonly (string | number)[],
   value: unknown,
+  pendingStyle?: Scalar["style"],
 ): SourceEdit | undefined {
   const { id, read, bytes, version } = loc;
   const lines = new SourceLines(bytes, isLegacy(version));
@@ -730,7 +760,11 @@ function setEdit(
       break;
     }
   }
-  let text = stringifyFragment(value, version, loc.sourceText, anchorName, verbatim);
+  const quoted =
+    existing && !empty && typeof value === "string"
+      ? quotedReplacement(value, pendingStyle ?? scalarStyle(kind, bytes[read(id, 4)]), loc, lines)
+      : undefined;
+  let text = quoted ?? stringifyFragment(value, version, loc.sourceText, anchorName, verbatim);
   if (loc.ordered?.alias) return { range: aliasRange(id, read), text };
   if (loc.ordered?.implicit) {
     const end = nodeRange(id, read)[1];
@@ -772,7 +806,7 @@ function setEdit(
   }
   let [start, end] = contentRange(id, read);
   // Keep the original anchor in the source, including its position relative to comments.
-  if (anchor) text = text.slice(anchorName.length + 2);
+  if (anchor && quoted === undefined) text = text.slice(anchorName.length + 2);
   if (kind === 6) {
     // Replacing the block also consumes its header, including the inline comment.
     const headerEnd = blockHeaderEnd(id, read);

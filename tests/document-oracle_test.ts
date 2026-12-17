@@ -280,7 +280,7 @@ test("document edits match the source model across operation pairs and flush bou
             switch (op) {
               case "value":
                 node.value = model.value = "東京";
-                model.style = "plain";
+                if (model.style === "literal" || model.style === "folded") model.style = "plain";
                 break;
               case "before":
                 node.commentBefore = model.before = " 設定";
