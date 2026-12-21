@@ -105,7 +105,7 @@ test("legacy merge directives never shadow an editable literal key", () => {
     for (const literal of ['"<<"', "'<<'", "!!str <<"]) {
       const base = merge + ": {a: 1}\n";
       const doc = yaml.parseDocument(base + literal + ": old\n");
-      doc.get("<<")!.comment = " key";
+      doc.get("<<")!.lineComment = " key";
       doc.set("<<", "new");
       expect(doc.toString()).toBe(base + literal + ": new # key\n");
       expect(doc.getValue([])).toStrictEqual({ a: 1, "<<": "new" });
@@ -133,15 +133,15 @@ test("replacing anchored settings preserves the anchor line, comments and alias 
   }
 });
 
-test("a block sequence item keeps commentBefore above its dash and comment on the dash line", () => {
+test("a block sequence item keeps headComment above its dash and lineComment on the dash line", () => {
   using yaml = new YAML();
   const source = "- name: api\n  port: 80\n";
   for (const beforeFirst of [true, false]) {
     const doc = yaml.parseDocument(source);
     const item = doc.get(0)!;
-    if (beforeFirst) item.commentBefore = " before";
-    item.comment = " inline";
-    if (!beforeFirst) item.commentBefore = " before";
+    if (beforeFirst) item.headComment = " before";
+    item.lineComment = " inline";
+    if (!beforeFirst) item.headComment = " before";
     expect(doc.toString()).toBe("# before\n- # inline\n  name: api\n  port: 80\n");
   }
 });
@@ -163,9 +163,9 @@ test("commenting a compact collection keeps its children aligned and preserves t
           const doc = yaml.parseDocument(src);
           const values = [child, "next"];
           for (const comment of [" memo", " updated", null]) {
-            doc.get(path)!.comment = comment;
+            doc.get(path)!.lineComment = comment;
             const edited = doc.toString();
-            expect(doc.get(path)!.comment).toBe(comment ?? undefined);
+            expect(doc.get(path)!.lineComment).toBe(comment ?? undefined);
             expect(yaml.parse(edited)).toStrictEqual(indent ? { items: values } : values);
             expect(edited).toContain(column + first + eol + column + rest);
           }
@@ -226,7 +226,7 @@ interface Entry {
   value: string;
   style: Style;
   before: string | null;
-  comment: string | null;
+  lineComment: string | null;
 }
 
 // Independent renderer for a small YAML grammar: one editable string and
@@ -252,7 +252,7 @@ function render(entry: Entry, eol: string) {
   }
   const lines = [];
   if (entry.before !== null) lines.push("#" + entry.before);
-  lines.push("name: " + token + (entry.comment === null ? "" : " #" + entry.comment));
+  lines.push("name: " + token + (entry.lineComment === null ? "" : " #" + entry.lineComment));
   if (entry.style === "literal" || entry.style === "folded") lines.push("  " + entry.value);
   lines.push("keep: 0x50 # untouched", "");
   return lines.join(eol);
@@ -275,7 +275,7 @@ test("document edits match the source model across operation pairs and flush bou
     for (const first of operations) {
       for (const second of operations) {
         for (const flushBetween of [false, true]) {
-          const model: Entry = { value: "demo", style: "plain", before: null, comment: " old" };
+          const model: Entry = { value: "demo", style: "plain", before: null, lineComment: " old" };
           const doc = yaml.parseDocument(render(model, eol));
           const node = doc.get("name")!;
           for (const [index, op] of [first, second].entries()) {
@@ -285,13 +285,13 @@ test("document edits match the source model across operation pairs and flush bou
                 if (model.style === "literal" || model.style === "folded") model.style = "plain";
                 break;
               case "before":
-                node.commentBefore = model.before = " 設定";
+                node.headComment = model.before = " 設定";
                 break;
               case "comment":
-                node.comment = model.comment = " 本番";
+                node.lineComment = model.lineComment = " 本番";
                 break;
               case "removeComment":
-                node.comment = model.comment = null;
+                node.lineComment = model.lineComment = null;
                 break;
               default:
                 node.style = model.style = op;
@@ -373,8 +373,8 @@ test("map and sequence edits keep comments attached to the surviving entries", (
                 expect(output.includes("# inline " + key), label).toBe(index >= 0);
                 if (index >= 0) {
                   const node = bucket.get(mapping ? key : index)!;
-                  expect(node.commentBefore, label).toBe(" before " + key);
-                  expect(node.comment, label).toBe(" inline " + key);
+                  expect(node.headComment, label).toBe(" before " + key);
+                  expect(node.lineComment, label).toBe(" inline " + key);
                 }
               }
             }

@@ -11,18 +11,18 @@ test("node handles edit the owning document and retain source formatting", () =>
   const port = doc.get(path)!;
   path.pop();
   expect(port.value).toBe(80);
-  expect(port.comment).toBe(" dev");
-  expect(port.commentBefore).toBe(" first\n second");
-  port.commentBefore = " 本番\n 設定";
-  port.comment = "prod";
+  expect(port.lineComment).toBe(" dev");
+  expect(port.headComment).toBe(" first\n second");
+  port.headComment = " 本番\n 設定";
+  port.lineComment = "prod";
   expect(doc.toString()).toBe(
     source.replace("first", "本番").replace("second", "設定").replace("# dev", "#prod"),
   );
-  port.commentBefore = undefined;
-  port.comment = null;
+  port.headComment = undefined;
+  port.lineComment = null;
   port.value = 90;
-  expect(port.comment).toBeUndefined();
-  expect(port.commentBefore).toBeUndefined();
+  expect(port.lineComment).toBeUndefined();
+  expect(port.headComment).toBeUndefined();
   expect(doc.toString()).toBe("\ufeff# document\r\n\r\nserver:\r\n  port: 90\r\n# after\r\n");
   expect(doc.get("missing")).toBeUndefined();
   expect(yaml.parseDocument("").get([])).toBeUndefined();
@@ -44,36 +44,36 @@ test("comments on sequences, flow entries, nested collections and empty values",
   ] as const) {
     const doc = yaml.parseDocument(source);
     const node = doc.get(path)!;
-    node.comment = " test";
-    expect(node.comment).toBe(" test");
+    node.lineComment = " test";
+    expect(node.lineComment).toBe(" test");
     expect(doc.toString()).toBe(want);
   }
   const list = yaml.parseDocument("list:\n  [a, b]\n");
-  list.get(["list", 0])!.comment = " first";
+  list.get(["list", 0])!.lineComment = " first";
   expect(list.get("list")!.value).toStrictEqual(["a", "b"]);
   const flow = yaml.parseDocument("{a: x, b: y}");
   const a = flow.get("a")!;
-  a.comment = " inline";
-  a.commentBefore = " before";
+  a.lineComment = " inline";
+  a.headComment = " before";
   expect(flow.get([])!.value).toStrictEqual({ a: "x", b: "y" });
   const root = yaml.parseDocument("x").get([])!;
-  root.commentBefore = "";
-  expect(root.commentBefore).toBe("");
-  root.commentBefore = null;
+  root.headComment = "";
+  expect(root.headComment).toBe("");
+  root.headComment = null;
   expect(() => {
-    root.comment = "a\nb";
+    root.lineComment = "a\nb";
   }).toThrow();
   const mapping = yaml.parseDocument("a: x").get([])!;
-  expect(mapping.comment).toBeUndefined();
-  expect(mapping.style).toBeUndefined();
+  expect(mapping.lineComment).toBeUndefined();
+  expect(mapping.style).toBe("block");
   expect(() => {
-    mapping.comment = "x";
+    mapping.lineComment = "x";
   }).toThrow();
   using legacy = new YAML({ version: "1.1" });
   const legacyRoot = legacy.parseDocument("foo").get([])!;
-  legacyRoot.commentBefore = "a\u2028b";
-  legacyRoot.comment = "ok";
-  expect(legacyRoot.commentBefore).toBe("a\nb");
+  legacyRoot.headComment = "a\u2028b";
+  legacyRoot.lineComment = "ok";
+  expect(legacyRoot.headComment).toBe("a\nb");
 });
 
 test("string replacements retain quotes, comments and anchors", () => {
@@ -121,14 +121,103 @@ test("single quotes retain line breaks when folding is lossless", () => {
   }
 });
 
+test("collection styles compose with pending scalar edits and preserve sibling bytes", () => {
+  using yaml = new YAML();
+  const doc = yaml.parseDocument(
+    "server:\r\n  host: localhost\r\n  ports:\r\n    - 80\r\n    - 443\r\nother: 'keep'\r\n",
+  );
+  const server = doc.get("server")!;
+  const ports = server.get("ports")!;
+  server.get("host")!.style = "double";
+  ports.style = "flow";
+  expect(ports.style).toBe("flow");
+  ports.style = "flow";
+  expect(doc.toString()).toBe(
+    "server:\r\n  host: \"localhost\"\r\n  ports: [80, 443]\r\nother: 'keep'\r\n",
+  );
+  ports.style = "block";
+  expect(doc.toString()).toContain("ports:\r\n    - 80\r\n    - 443\r\n");
+  server.style = "flow";
+  expect(doc.toString()).toBe(
+    "server: {host: \"localhost\", ports: [80, 443]}\r\nother: 'keep'\r\n",
+  );
+  expect(ports.style).toBe("flow");
+  expect(() => {
+    ports.style = "block";
+  }).toThrow(RangeError);
+  server.style = "block";
+  expect(server.style).toBe("block");
+  expect(ports.style).toBe("flow");
+  expect(doc.toString()).toContain('server:\r\n  host: "localhost"\r\n  ports: [80, 443]');
+});
+
+test("collection styles retain anchors, aliases, tags, comments and scalar spellings", () => {
+  using yaml = new YAML();
+  for (const source of [
+    "a: &base\n  - &port 0x50 # http\n  - *port # same\ncopy: *base\n",
+    "a: # header\n  - '東京'\n  # before\n  - !!str 123\n",
+    "a: [1, # one\n  2 # two\n  ] # ports\n",
+    "a: {x: 2, y: [1, 2]}",
+    "a:\n  - x: 1\n    y: [abc]\n  - hi\n",
+    "a:\n- hello, world\n- !!str\n-\n",
+    "a:\n  b: | # block\n    hi\n    bye\n  c: 2\n",
+    "a:\n  - x\n  - &x # c\n    b: hello\n",
+    "a:\n  - &key name\n  - *key : 'value'\n",
+    "a: [\n  # first\n  hello,\n  world\n  ]\n",
+    "a:\n  - x\n  - |\n    hi\nnext: 42",
+    "a:\n  - [1,\n    2]\n",
+  ]) {
+    const doc = yaml.parseDocument(source);
+    const node = doc.get("a")!;
+    const initial = node.style!;
+    for (const style of [initial === "flow" ? "block" : "flow", initial] as const) {
+      node.style = style;
+      const output = doc.toString();
+      expect(node.style).toBe(style);
+      expect(yaml.parse(output), output).toStrictEqual(yaml.parse(source));
+      for (const token of source.match(/#[^\n]*|[&*]\w+|!!str|0x50|'[^']*'/g) ?? [])
+        expect(output).toContain(token);
+    }
+  }
+});
+
+test("root collection styles and incompatible styles", () => {
+  using yaml = new YAML();
+  const doc = yaml.parseDocument("[1, 2]");
+  const root = doc.get([])!;
+  root.style = "block";
+  expect(doc.toString()).toBe("- 1\n- 2");
+  root.style = "flow";
+  expect(doc.toString()).toBe("[1, 2]");
+  const commented = yaml.parseDocument("[x, y # item\n ] # list\n");
+  commented.get([])!.style = "block";
+  expect(commented.toString()).toBe("# list\n- x\n- y # item\n");
+  const nested = yaml.parseDocument("{a: [1,2], b: [3,4]}");
+  nested.get([])!.style = "block";
+  expect(nested.toString()).toBe("a: [1,2]\nb: [3,4]");
+  expect(() => {
+    yaml.parseDocument('- "\\ud800\n  x"\n').get([])!.style = "flow";
+  }).toThrow(/Invalid YAML escape/);
+  expect(() => {
+    root.style = "single";
+  }).toThrow(TypeError);
+  expect(() => {
+    root.get(0)!.style = "flow";
+  }).toThrow(TypeError);
+  expect(() => {
+    yaml.parseDocument("{}").get([])!.style = "block";
+  }).toThrow(RangeError);
+  expect(doc.toString()).toBe("[1, 2]");
+});
+
 test("node style edits preserve values, comments and anchors", () => {
   using yaml = new YAML();
   const doc = yaml.parseDocument("name: &name 'demo'  # old\ncopy: *name\n");
   const name = doc.get("name")!;
   expect(name.style).toBe("single");
   name.style = "literal";
-  name.comment = " new";
-  name.commentBefore = " before";
+  name.lineComment = " new";
+  name.headComment = " before";
   expect(doc.toString()).toBe("# before\nname: &name |2-  # new\n  demo\ncopy: *name\n");
   expect(doc.get("copy")!.value).toBe("demo");
   name.style = "plain";
@@ -177,12 +266,12 @@ test("scalar writes share a scan and pending values are visible across handles",
   });
   const port = doc.get(["server", "port"])!;
   port.value = 8080;
-  port.comment = " prod";
+  port.lineComment = " prod";
   port.value = 9000;
   const host = doc.get(["server", "host"])!;
   host.value = "example.org";
   expect(doc.get(["server", "port"])!.value).toBe(9000);
-  expect(port.comment).toBe(" prod");
+  expect(port.lineComment).toBe(" prod");
   expect(scans).toBe(1);
   expect(doc.get("server")!.value).toEqual({ port: 9000, host: "example.org" });
   expect(doc.toString()).toBe("server:\n  port: 9000 # prod\n  host: example.org\n");
@@ -195,7 +284,7 @@ test("scalar writes share a scan and pending values are visible across handles",
   doc.get("server")!.value = { enabled: true };
   expect(doc.get(["server", "enabled"])!.value).toBe(true);
   expect(scans).toBe(4);
-  doc.get(["server", "enabled"])!.comment = " invalid\0";
+  doc.get(["server", "enabled"])!.lineComment = " invalid\0";
   expect(() => doc.toString()).toThrow();
   expect(doc.getValue(["server", "enabled"])).toBe(true);
 });
@@ -209,7 +298,7 @@ test("inline scalar styles share the pending value and source ranges", () => {
   const root = doc.get([])!;
   root.value = "new";
   root.style = "single";
-  root.commentBefore = " before";
+  root.headComment = " before";
   expect(root.style).toBe("single");
   expect(root.value).toBe("new");
   expect(scans).toBe(1);
@@ -217,9 +306,57 @@ test("inline scalar styles share the pending value and source ranges", () => {
   root.style = "double";
   root.style = "plain";
   root.style = "plain";
-  root.comment = undefined;
+  root.lineComment = undefined;
   expect(doc.toString()).toBe("# before\nnew");
   root.value = "true";
   expect(root.style).toBe("double");
   expect(scans).toBe(3);
+});
+test("document nodes expose kind and one-based Unicode source positions after edits", () => {
+  using yaml = new YAML();
+  const doc = yaml.parseDocument("🌲: &a [one, two]\r\ncopy: *a\r\n");
+  expect(doc.get([])?.kind).toBe("mapping");
+  const seq = doc.get("🌲")!;
+  expect([seq.kind, seq.line, seq.column]).toStrictEqual(["sequence", 1, 4]);
+  expect(seq.get(0)?.kind).toBe("scalar");
+  const alias = doc.get("copy")!;
+  expect([alias.kind, alias.line, alias.column]).toStrictEqual(["alias", 2, 7]);
+  alias.headComment = " note";
+  expect(alias.line).toBe(3);
+});
+
+test("trailing comments stay distinct from the next entry's leading comments", () => {
+  using yaml = new YAML();
+  const doc = yaml.parseDocument("a: 1 # line\r\n# next\r\nb: 2");
+  const a = doc.get("a")!;
+  const b = doc.get("b")!;
+  expect(a.footComment).toBeUndefined();
+  a.footComment = " foot\n more";
+  expect(doc.toString()).toBe("a: 1 # line\r\n# foot\r\n# more\r\n\r\n# next\r\nb: 2");
+  expect(a.footComment).toBe(" foot\n more");
+  expect(b.headComment).toBe(" next");
+  a.footComment = null;
+  expect(a.footComment).toBeUndefined();
+  b.footComment = " last";
+  expect(b.footComment).toBe(" last");
+  const root = yaml.parseDocument("[1]\n").get([])!;
+  root.footComment = " end";
+  expect(root.footComment).toBe(" end");
+  expect(root.get(0)?.footComment).toBeUndefined();
+  expect(() => {
+    root.get(0)!.footComment = " invalid";
+  }).toThrow(RangeError);
+});
+
+test("foot comments preserve block scalar values and legacy line breaks", () => {
+  using yaml = new YAML();
+  const doc = yaml.parseDocument("a: |\n  text");
+  const node = doc.get("a")!;
+  node.footComment = " foot";
+  expect(node.value).toBe("text");
+  expect(node.footComment).toBe(" foot");
+  using legacy = new YAML({ version: "1.1" });
+  const seq = legacy.parseDocument("- 1\n- 2\n");
+  seq.get(0)!.footComment = " first\u0085 second";
+  expect(seq.toString()).toBe("- 1\n# first\n# second\n\n- 2\n");
 });

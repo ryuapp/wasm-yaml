@@ -36,7 +36,7 @@ interface Collection {
   flow: boolean;
   start: number;
   close: number;
-  items: { id: number; start: number; end: number }[];
+  items: { id: number; start: number; end: number; sibling: number | undefined }[];
 }
 
 export class SourceLines {
@@ -118,6 +118,7 @@ export function insertEntry(
   value: string,
   lines: SourceLines,
   key?: string,
+  completeEntry = false,
 ): SourceEdit {
   const { bytes } = lines;
   const { mapping, flow, items, start, close } = collection;
@@ -143,10 +144,81 @@ export function insertEntry(
   const text =
     (terminated ? "" : newline) +
     indent +
-    (mapping ? "" : "- ") +
+    (mapping || completeEntry ? "" : "- ") +
     value +
     (terminated ? newline : "");
   return { range: [end, end], text };
+}
+
+// Include the contiguous head comment and the inline comment of this entry.
+export function entryRange(
+  item: Collection["items"][number],
+  lines: SourceLines,
+  comments: readonly CommentRange[],
+  flow: boolean,
+) {
+  const line = lines.start(item.start);
+  const prefix = lines.bytes.subarray(line, item.start);
+  const before = prefix.every(horizontal)
+    ? precedingComments(lines, comments, line, decoder.decode(prefix))
+    : line;
+  const start = before + prefix.length;
+  if (flow) {
+    const { bytes } = lines;
+    let at = item.end;
+    while (horizontal(bytes[at])) at++;
+    const comma = bytes[at] === 44;
+    if (comma) at++;
+    while (horizontal(bytes[at])) at++;
+    const note = comments.find(([hash]) => hash === at);
+    if (note) return { start, end: note[1], comma, comment: at };
+    return { start, end: item.end, comma: false };
+  }
+  const [after, end] = afterCommentEdit(
+    lines,
+    comments,
+    item.start,
+    item.end,
+    item.sibling,
+    null,
+  ).range;
+  return { start, end: end - lines.breakBefore(end), comma: false, foot: end > after };
+}
+
+export function spliceEntries(
+  collection: Collection,
+  start: number,
+  count: number,
+  text: string,
+  lines: SourceLines,
+  nested: boolean,
+  comments: readonly CommentRange[],
+  move: boolean,
+): SourceEdit {
+  const { items, flow } = collection;
+  const first = items[start];
+  if (!first) return insertEntry(collection, text, lines, undefined, true);
+  if (!count) {
+    const { start: at } = entryRange(first, lines, comments, flow);
+    if (flow) return { range: [at, at], text: text + ", " };
+    const indent = " ".repeat(collection.start - lines.start(collection.start));
+    return { range: [at, at], text: text + lines.newline(at) + indent };
+  }
+  const last = items[start + count - 1];
+  if (text) {
+    if (move) {
+      const from = entryRange(first, lines, comments, flow);
+      const to = entryRange(last, lines, comments, flow);
+      return { range: [from.start, to.end], text: text + (to.comma ? "," : "") };
+    }
+    let end = last.end;
+    while (lines.breakBefore(end)) end -= lines.breakBefore(end);
+    return { range: [first.start, end], text };
+  }
+  // Treat the deleted span as one entry for separator and comment handling.
+  const merged = { ...first, end: last.end };
+  const remaining = [...items.slice(0, start), merged, ...items.slice(start + count)];
+  return removeEntry({ ...collection, items: remaining }, first.id, lines, nested, comments);
 }
 
 export function removeEntry(
@@ -254,6 +326,35 @@ export function beforeCommentEdit(
     if (!ownLine) text = newline + text + indent;
   }
   return { range: [start, end], text };
+}
+
+export function afterCommentEdit(
+  lines: SourceLines,
+  comments: readonly CommentRange[],
+  entry: number,
+  end: number,
+  sibling: number | undefined,
+  value: string | null,
+): SourceEdit {
+  const { bytes } = lines;
+  const indent = " ".repeat(entry - lines.start(entry));
+  const start = lines.after(end);
+  let stop = start;
+  for (const [hash, last] of comments) {
+    if (hash < start) continue;
+    if (hash !== stop + indent.length || lines.start(hash) !== stop) break;
+    stop = lines.after(last);
+  }
+  // A contiguous comment immediately above a sibling belongs to that sibling.
+  if (sibling !== undefined && stop === lines.start(sibling)) stop = start;
+  if (value === null) return { range: [start, stop], text: "" };
+  const newline = lines.newline(start);
+  const rows = value.split(lines.legacy ? /\r\n|[\r\n\u0085\u2028\u2029]/ : /\r\n|[\r\n]/);
+  let text = rows.map((row) => indent + commentText(row)).join(newline);
+  if (!lines.breakBefore(start)) text = newline + text;
+  if (stop < bytes.length || lines.breakBefore(stop)) text += newline;
+  if (stop < bytes.length && !lines.breakAt(stop)) text += newline;
+  return { range: [start, stop], text };
 }
 
 export function inlineCommentEdit(

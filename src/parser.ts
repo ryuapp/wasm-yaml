@@ -1,5 +1,7 @@
 import {
   anchorDefinition,
+  ChildSlot,
+  type NodePath,
   builtinTag,
   copyScanBuffer,
   createParserInstance,
@@ -14,21 +16,25 @@ import {
   recordReader,
   scanInput,
   singleLineString,
+  sourcePosition,
   YAMLParseError,
 } from "./runtime.ts";
 import { scalarText } from "./scalar-text.ts";
 import { quote, stringifyFragment } from "./emitter.ts";
 import {
   beforeCommentEdit,
+  afterCommentEdit,
   inlineCommentEdit,
   applyEdit,
   insertEntry,
   SourceLines,
   removeEntry,
+  spliceEntries,
+  entryRange,
   type SourceEdit,
 } from "./edits.ts";
 import { readTagDirectives, resolveLegacyTag, resolveTag } from "./tags.ts";
-import type { Scalar, YAMLVersion } from "./types.ts";
+import type { CollectionStyle, Scalar, ScalarStyle, YAMLVersion } from "./types.ts";
 import { isLegacy, versionName } from "./versions.ts";
 
 interface Properties {
@@ -64,6 +70,24 @@ function asPath(key: DocumentPath) {
 }
 
 export interface DocumentNode {
+  /** Anchor name without &. Renaming also updates references. */
+  get anchor(): string | undefined;
+  set anchor(name: string | null | undefined);
+  /** Target name without *. Assign to create or retarget an alias. */
+  get alias(): string | undefined;
+  set alias(name: string);
+  /** Explicit tag as written, including the leading !. */
+  get tag(): string | undefined;
+  set tag(token: string | null | undefined);
+  /** Direct children in source order. Mappings alternate keys and values. */
+  readonly content: readonly DocumentNode[];
+  /** Mapping indices count entries. Pass and receive alternating keys and values.
+   * Removed nodes retain the pre-edit snapshot. */
+  splice(start: number, deleteCount?: number, ...items: unknown[]): DocumentNode[];
+  readonly kind: "mapping" | "sequence" | "scalar" | "alias";
+  /** One-based source location. Columns count Unicode code points. */
+  readonly line: number;
+  readonly column: number;
   /** Half-open UTF-16 offsets in the current document. nodeEnd includes trailing comments. */
   readonly range: readonly [start: number, valueEnd: number, nodeEnd: number];
   get(key: string | number): DocumentNode | undefined;
@@ -71,18 +95,20 @@ export interface DocumentNode {
   has(key: string | number): boolean;
   delete(key: string | number): boolean;
   value: unknown;
-  get comment(): string | undefined;
-  set comment(value: string | null | undefined);
-  get commentBefore(): string | undefined;
-  set commentBefore(value: string | null | undefined);
-  get style(): Scalar["style"] | undefined;
-  set style(value: Scalar["style"]);
+  get lineComment(): string | undefined;
+  set lineComment(value: string | null | undefined);
+  get headComment(): string | undefined;
+  set headComment(value: string | null | undefined);
+  get footComment(): string | undefined;
+  set footComment(value: string | null | undefined);
+  get style(): ScalarStyle | CollectionStyle | undefined;
+  set style(value: ScalarStyle | CollectionStyle);
 }
 
 /** A source-preserving view of one YAML document. */
 export class YAMLDocument {
   #events!: () => Generator<ParseEvent, void>;
-  #lookup!: (path: readonly (string | number)[]) => Location;
+  #lookup!: (path: NodePath) => Location;
   #version: YAMLVersion;
   #provider: InstanceProvider;
   #source!: string;
@@ -115,6 +141,14 @@ export class YAMLDocument {
       this.#source = source;
       this.#pending = true;
     } else this.#load(source, true);
+  }
+
+  #useSnapshot(other: YAMLDocument) {
+    this.#pending = false;
+    this.#source = other.#source;
+    this.#lookup = other.#lookup;
+    this.#comments = other.#comments;
+    this.#events = other.#events;
   }
 
   #flush() {
@@ -170,17 +204,18 @@ export class YAMLDocument {
     this.#source = sourceText;
     this.#comments = comments.reverse();
     const readText = createTextReader(buffer, scan.offsets, sourceText);
-    this.#events = () => streamEvents(root, read, bytes, readText, this.#version);
+    this.#events = () => streamEvents(root, read, bytes, readText, version);
     // Each immutable snapshot owns its index. Only record IDs up to the
     // furthest requested item are kept; values are still decoded on demand.
-    let sequences: Map<number, number[]>;
+    let childrenById: Map<number, number[]>;
     const reader: Location["reader"] = {
+      mappingKey,
       offset: scan.offsets ? createStringOffset(buffer, scan.offsets) : (pos) => pos,
       readText,
-      sequenceItems(id, through) {
-        sequences ??= new Map();
-        let items = sequences.get(id);
-        if (!items) sequences.set(id, (items = []));
+      childIds(id, through) {
+        childrenById ??= new Map();
+        let items = childrenById.get(id);
+        if (!items) childrenById.set(id, (items = []));
         if (through >= items.length) {
           let item = items.length ? read(items[items.length - 1], 16) : read(id, 12);
           while (item && items.length <= through) {
@@ -237,7 +272,7 @@ export class YAMLDocument {
           reader,
           directives: 0,
           sourceText,
-          version: this.#version,
+          version,
           read,
           bytes,
         };
@@ -254,7 +289,12 @@ export class YAMLDocument {
         let child = read(id, 12);
         size = 0;
         let first = child;
-        if (kind === 4 && builtinTag(raw, read) === "omap") {
+        if (segment instanceof ChildSlot) {
+          if (kind !== 4 && kind !== 5) break;
+          const children = reader.childIds(id, segment.index);
+          child = children[segment.index];
+          first = kind === 5 ? children[segment.index - (segment.index % 2)] : child;
+        } else if (kind === 4 && builtinTag(raw, read) === "omap") {
           const hit = findOrderedEntry(
             id,
             segment,
@@ -281,7 +321,7 @@ export class YAMLDocument {
           Number.isSafeInteger(segment) &&
           segment >= 0
         ) {
-          const items = reader.sequenceItems(id, segment);
+          const items = reader.childIds(id, segment);
           child = items[segment];
           size = items.length;
           first = child;
@@ -322,7 +362,7 @@ export class YAMLDocument {
     return this.#readValue(path);
   }
 
-  #readValue(path: readonly (string | number)[]) {
+  #readValue(path: NodePath) {
     const loc = this.#lookup([]);
     if (!loc.docRoot) return undefined;
     return materialize(
@@ -338,8 +378,11 @@ export class YAMLDocument {
 
   /** Set or create a value in this document. */
   set(key: DocumentPath, value: unknown): this {
-    const path = asPath(key);
-    const node = this.get(path);
+    return this.#set(asPath(key), value);
+  }
+
+  #set(path: NodePath, value: unknown): this {
+    const node = this.#get(path);
     if (node) {
       node.value = value;
       return this;
@@ -352,7 +395,10 @@ export class YAMLDocument {
 
   /** Check whether a path exists, including entries with null values. */
   has(key: DocumentPath): boolean {
-    const path = asPath(key);
+    return this.#has(asPath(key));
+  }
+
+  #has(path: NodePath) {
     if (this.#pending || this.#layoutEdit) this.#ensureScanned();
     const first = this.#lookup(path);
     return first.id !== 0 && first.depth === path.length;
@@ -360,10 +406,14 @@ export class YAMLDocument {
 
   /** Return a live handle to the node at a source path. */
   get(key: DocumentPath): DocumentNode | undefined {
-    return this.has(key) ? YAMLDocument.#node(this, [...asPath(key)]) : undefined;
+    return this.#get([...asPath(key)]);
   }
 
-  static #node(doc: YAMLDocument, path: readonly (string | number)[]): DocumentNode {
+  #get(path: NodePath) {
+    return this.#has(path) ? YAMLDocument.#node(this, path) : undefined;
+  }
+
+  static #node(doc: YAMLDocument, path: NodePath): DocumentNode {
     function current() {
       if (doc.#layoutEdit) doc.#flush();
       const loc = doc.#lookup(path);
@@ -383,7 +433,7 @@ export class YAMLDocument {
       );
     }
     function commentKey(loc: Location, before: boolean) {
-      return `${loc.id}:${before ? "commentBefore" : "comment"}`;
+      return `${loc.id}:${before ? "headComment" : "lineComment"}`;
     }
     function writeComment(before: boolean, value: string | null | undefined) {
       let loc = current();
@@ -411,13 +461,32 @@ export class YAMLDocument {
         return inlineCommentEdit(lines, doc.#comments, end, value, blockCollection);
       }
     }
+    function footEdit(value: string | null) {
+      doc.#flush();
+      const loc = current();
+      const { read, parent, raw } = loc;
+      if (parent && read(parent, 8) & 1) return;
+      const next = parent && read(raw, 16);
+      const lines = new SourceLines(loc.bytes, isLegacy(loc.version));
+      const edit = afterCommentEdit(
+        lines,
+        doc.#comments,
+        entryStart(loc),
+        documentNodeRange(loc)[1],
+        next ? read(next, 24) : undefined,
+        value,
+      );
+      return value === null ? edit : protectBlockEnd(loc, lines, edit);
+    }
     function readComment(before: boolean) {
       let loc = current();
       const pending = doc.#edits.get(commentKey(loc, before));
       if (pending) return typeof pending.value === "string" ? pending.value : undefined;
       doc.#flush();
       loc = current();
-      const edit = commentEdit(loc, before, null);
+      return commentText(loc, commentEdit(loc, before, null));
+    }
+    function commentText(loc: Location, edit: SourceEdit | undefined) {
       if (!edit) return undefined;
       const [start, end] = edit.range;
       const rows = doc.#comments.filter(([hash]) => hash >= start && hash < end);
@@ -426,7 +495,115 @@ export class YAMLDocument {
           .map(([hash, stop]) => new TextDecoder().decode(loc.bytes.subarray(hash + 1, stop)))
           .join("\n");
     }
-    return {
+    function position() {
+      doc.#flush();
+      const loc = current();
+      const start = loc.raw === loc.id ? documentNodeRange(loc)[0] : propertyStart(loc);
+      return sourcePosition(loc.bytes, start, loc.version);
+    }
+    function writeProperty(kind: 8 | 10, token: string | null | undefined) {
+      doc.#flush();
+      const loc = current();
+      const edits = propertyEdits(loc, kind, token ?? null);
+      if (edits.length) doc.#load(applyEdit(loc.bytes, edits), true);
+    }
+    const handle: DocumentNode = {
+      get anchor(): string | undefined {
+        return propertyToken(current(), 8);
+      },
+      set anchor(name: string | null | undefined) {
+        writeProperty(8, name);
+      },
+      get tag(): string | undefined {
+        return propertyToken(current(), 10);
+      },
+      set tag(token: string | null | undefined) {
+        writeProperty(10, token);
+      },
+      get alias(): string | undefined {
+        const { id, read, reader } = current();
+        if ((read(id) & 255) === 9) {
+          const target = read(id, 4);
+          return reader.readText(read(target, 4), read(target, 8));
+        }
+      },
+      set alias(name: string) {
+        doc.#flush();
+        const loc = current();
+        validateName(name);
+        if (propertyId(loc, 8) || loc.ordered)
+          throw new TypeError("Cannot replace an anchored or ordered entry with an alias");
+        const edit = setEdit(loc, path, new AliasReference(name))!;
+        doc.#load(applyEdit(loc.bytes, [edit]), true);
+      },
+      splice(start, deleteCount, ...items) {
+        doc.#flush();
+        const loc = current();
+        const kind = loc.read(loc.id) & 255;
+        if (kind !== 4 && kind !== 5) throw new TypeError("splice requires a collection");
+        const stride = kind === 5 ? 2 : 1;
+        if (items.length % stride)
+          throw new TypeError("Expected alternating mapping keys and values");
+        const collection = layout(loc.id, loc.read);
+        const length = collection.items.length;
+        const index = Math.trunc(start) || 0;
+        const at = index < 0 ? Math.max(length + index, 0) : Math.min(index, length);
+        const count =
+          arguments.length < 2
+            ? length - at
+            : Math.min(Math.max(Math.trunc(deleteCount ?? 0) || 0, 0), length - at);
+        if (!count && !items.length) return [];
+        const lines = new SourceLines(loc.bytes, isLegacy(loc.version));
+        const { text, move } = spliceText(loc, collection, lines, items, at, count);
+        const edit = spliceEntries(
+          collection,
+          at,
+          count,
+          text,
+          lines,
+          path.length > 0,
+          doc.#comments,
+          move,
+        );
+        if (!items.length) protectPreviousBlock(loc, collection, lines, edit);
+        const safe = protectBlockEnd(loc, lines, edit);
+        const removed: DocumentNode[] = [];
+        if (count) {
+          const original = new YAMLDocument(doc.#source, doc.#version, doc.#provider, true);
+          original.#useSnapshot(doc);
+          for (let i = 0; i < count * stride; i++)
+            removed.push(YAMLDocument.#node(original, [...path, new ChildSlot(at * stride + i)]));
+        }
+        // A moved anchor can still be referenced outside the edited range.
+        // Re-scan the candidate before accepting a new alias order.
+        if (move) doc.#load(applyEdit(loc.bytes, [safe]), true);
+        else doc.#layoutEdit = checkAliases(loc, safe);
+        return removed;
+      },
+      get content() {
+        const loc = current();
+        const kind = loc.read(loc.id) & 255;
+        if (kind !== 4 && kind !== 5) return Object.freeze([]);
+        return Object.freeze(
+          loc.reader
+            .childIds(loc.id, Infinity)
+            .map((_, index) => YAMLDocument.#node(doc, [...path, new ChildSlot(index)])),
+        );
+      },
+      get kind(): DocumentNode["kind"] {
+        const loc = current();
+        const kind = loc.read(loc.id) & 255;
+        if (kind === 4) return "sequence";
+        if (kind === 5) return "mapping";
+        if (kind === 9) return "alias";
+        return "scalar";
+      },
+      get line() {
+        return position().line;
+      },
+      get column() {
+        return position().column;
+      },
       get range(): DocumentNode["range"] {
         doc.#flush();
         const loc = current();
@@ -436,27 +613,46 @@ export class YAMLDocument {
       },
       get(key) {
         current();
-        return doc.get([...path, key]);
+        return doc.#get([...path, key]);
       },
       set(key, value) {
         current();
-        doc.set([...path, key], value);
+        doc.#set([...path, key], value);
         return this;
       },
       has(key) {
         current();
-        return doc.has([...path, key]);
+        return doc.#has([...path, key]);
       },
       delete(key) {
         current();
-        return doc.delete([...path, key]);
+        return doc.#delete([...path, key]);
       },
       get value() {
         const pending = doc.#edits.get(`${current().id}:value`);
-        return pending ? pending.value : doc.getValue(path);
+        if (pending) return pending.value;
+        doc.#ensureScanned();
+        current();
+        return doc.#readValue(path);
       },
       set value(value: unknown) {
         let loc = current();
+        if (isMappingKey(loc)) {
+          doc.#flush();
+          loc = current();
+          if (typeof value === "string" || typeof value === "number") {
+            const other = doc.#lookup([...path.slice(0, -1), value]);
+            if (other.depth === path.length && other.entry !== loc.entry)
+              throw new RangeError("Duplicate mapping key");
+          }
+          doc.#layoutEdit = setEdit(
+            loc,
+            path,
+            value,
+            typeof value === "string" && /[\r\n]/.test(value) ? "double" : undefined,
+          );
+          return;
+        }
         if (
           batchable(loc) &&
           (value === null ||
@@ -481,28 +677,48 @@ export class YAMLDocument {
           doc.#layoutEdit = setEdit(loc, path, value)!;
         }
       },
-      get comment(): string | undefined {
+      get lineComment(): string | undefined {
         return readComment(false);
       },
-      set comment(value: string | null | undefined) {
+      set lineComment(value: string | null | undefined) {
         writeComment(false, value);
       },
-      get commentBefore(): string | undefined {
+      get headComment(): string | undefined {
         return readComment(true);
       },
-      set commentBefore(value: string | null | undefined) {
+      set headComment(value: string | null | undefined) {
         writeComment(true, value);
       },
-      get style(): Scalar["style"] | undefined {
+      get footComment(): string | undefined {
+        const edit = footEdit(null);
+        return commentText(current(), edit);
+      },
+      set footComment(value: string | null | undefined) {
+        const edit = footEdit(value ?? null);
+        if (!edit) throw new RangeError("Flow entries have no separate trailing comment position");
+        doc.#layoutEdit = edit;
+      },
+      get style(): ScalarStyle | CollectionStyle | undefined {
         const loc = current();
         if (loc.ordered?.implicit) return undefined;
         const pending = doc.#edits.get(`${loc.id}:value`);
         if (pending) return pending.style;
         const kind = loc.read(loc.id) & 255;
+        if (kind === 4 || kind === 5) return loc.read(loc.id, 8) & 1 ? "flow" : "block";
         if ([1, 2, 3, 6].includes(kind)) return scalarStyle(kind, loc.bytes[loc.read(loc.id, 4)]);
       },
-      set style(style: Scalar["style"]) {
+      set style(style: ScalarStyle | CollectionStyle) {
         let loc = current();
+        if (style === "flow" || style === "block") {
+          doc.#flush();
+          loc = current();
+          const kind = loc.read(loc.id) & 255;
+          if (kind !== 4 && kind !== 5)
+            throw new TypeError("Collection styles require a sequence or mapping");
+          if (Boolean(loc.read(loc.id, 8) & 1) === (style === "flow")) return;
+          doc.#layoutEdit = collectionStyleEdit(loc, style, doc.#comments);
+          return;
+        }
         if (batchable(loc)) {
           const pending = doc.#edits.get(`${loc.id}:value`);
           const value = pending ? pending.value : doc.#readValue(path);
@@ -531,7 +747,7 @@ export class YAMLDocument {
         loc = current();
         const value = doc.#readValue(path);
         if (typeof value !== "string" || (loc.read(loc.id) & 255) === 9)
-          throw new TypeError("Only string scalars have an editable style");
+          throw new TypeError("Scalar styles require a string");
         const edit = scalarStyleEdit(loc, style, value);
         if (edit) {
           const candidate = new YAMLDocument(
@@ -540,20 +756,26 @@ export class YAMLDocument {
             doc.#provider,
             true,
           );
-          if (candidate.getValue(path) !== value)
+          candidate.#ensureScanned();
+          if (candidate.#readValue(path) !== value)
             throw new RangeError("This style cannot represent this string at the selected path");
-          doc.#source = candidate.#source;
-          doc.#lookup = candidate.#lookup;
-          doc.#comments = candidate.#comments;
-          doc.#events = candidate.#events;
+          doc.#useSnapshot(candidate);
         }
       },
     };
+    nodeSources.set(handle, () => {
+      doc.#flush();
+      return { loc: current(), comments: doc.#comments };
+    });
+    return handle;
   }
 
   /** Remove an entry and return whether it existed. Deleting the root sets it to null. */
   delete(key: DocumentPath): boolean {
-    const path = asPath(key);
+    return this.#delete(asPath(key));
+  }
+
+  #delete(path: NodePath) {
     this.#ensureScanned();
     const loc = this.#lookup(path);
     if (!loc.id || loc.depth !== path.length) return false;
@@ -565,18 +787,7 @@ export class YAMLDocument {
     const collection = layout(parent, loc.read);
     const lines = new SourceLines(loc.bytes, isLegacy(loc.version));
     const edit = removeEntry(collection, entry, lines, path.length > 1, this.#comments);
-    if (!collection.flow) {
-      const previous = collection.items.find((item) => item.end === edit.range[0]);
-      if (previous) {
-        const tail = lastContent(previous.value, loc.read);
-        if (
-          (loc.read(tail) & 255) === 6 &&
-          loc.bytes.subarray(loc.read(tail, 4), blockHeaderEnd(tail, loc.read)).includes(43)
-        ) {
-          edit.range = [edit.range[0], lines.afterBlankLines(edit.range[1])];
-        }
-      }
-    }
+    protectPreviousBlock(loc, collection, lines, edit);
     this.#layoutEdit = checkAliases(loc, edit);
     return true;
   }
@@ -591,7 +802,7 @@ type ReadRecord = (id: number, offset?: number) => number;
 
 interface Location {
   ordered?: { parent: number; entry: number; implicit: boolean; alias: boolean };
-  reader: PathReader & { offset: (pos: number) => number };
+  reader: PathReader & { mappingKey: (id: number) => unknown; offset: (pos: number) => number };
   directives: number;
   docRoot: number;
   sourceText: string;
@@ -604,6 +815,122 @@ interface Location {
   version: YAMLVersion;
   read: ReadRecord;
   bytes: Uint8Array;
+}
+
+const nodeSources = new WeakMap<
+  object,
+  () => { loc: Location; comments: readonly SourceRange[] }
+>();
+
+function spliceText(
+  loc: Location,
+  collection: ReturnType<typeof layout>,
+  lines: SourceLines,
+  items: unknown[],
+  at: number,
+  count: number,
+) {
+  const { flow, mapping, start } = collection;
+  const indent = start - lines.start(start);
+  const separator = flow ? ", " : lines.newline(start) + " ".repeat(indent);
+  const dash = flow || mapping ? "" : "- ";
+  const verbatim = usesVerbatimTags(loc);
+  const sources = items.map((item) =>
+    item && typeof item === "object" ? nodeSources.get(item)?.() : undefined,
+  );
+  const move = sources.some(Boolean);
+  if (!mapping && !move) {
+    const text = items.length
+      ? dash + stringifyFragment(items, loc.version, loc.sourceText, "", verbatim, separator + dash)
+      : "";
+    return { text, move };
+  }
+  const entries: string[] = [];
+  const keys = new Set<unknown>();
+  function addKey(key: unknown) {
+    if (key === undefined) return;
+    if (keys.has(key)) throw new RangeError("Duplicate mapping key");
+    keys.add(key);
+  }
+  if (mapping && items.length) {
+    collection.items.forEach((item, index) => {
+      if (index < at || index >= at + count) addKey(loc.reader.mappingKey(item.id));
+    });
+  }
+  const fragment = (value: unknown) =>
+    stringifyFragment(value, loc.version, loc.sourceText, "", verbatim);
+  for (let i = 0; i < items.length; i += mapping ? 2 : 1) {
+    const source = sources[i];
+    if (mapping && source === undefined && !sources[i + 1]) {
+      const key = items[i];
+      addKey(key);
+      entries.push(fragment(key) + ": " + fragment(items[i + 1]));
+      continue;
+    }
+    if (!source) {
+      if (mapping) throw new TypeError("Expected a mapping key node");
+      entries.push(dash + fragment(items[i]));
+      continue;
+    }
+    const { loc: from, comments } = source;
+    const { read, parent, entry } = from;
+    if (
+      !parent ||
+      (read(parent) & 255) !== (mapping ? 5 : 4) ||
+      Boolean(read(parent, 8) & 1) !== flow
+    )
+      throw new TypeError("Move entries between collections of the same kind and style");
+    const raw = mapping ? read(entry, 16) : entry;
+    if (
+      mapping &&
+      (from.raw !== entry || sources[i + 1]?.loc.read !== read || sources[i + 1]?.loc.raw !== raw)
+    )
+      throw new TypeError("Move both nodes of the same mapping entry together");
+    const item = entryLayout(entry, raw, mapping, read);
+    const origin = new SourceLines(from.bytes, isLegacy(from.version));
+    if (!flow && item.start - origin.start(item.start) !== indent)
+      throw new RangeError("Moved block entries must have the same indentation");
+    if (mapping) addKey(from.reader.mappingKey(entry));
+    const range = entryRange(item, origin, comments, flow);
+    const readText = from.reader.readText;
+    const head =
+      flow && range.start < item.start
+        ? lines.newline(start) + " ".repeat(item.start - origin.start(item.start))
+        : "";
+    if (range.comment !== undefined) {
+      entries.push(
+        head +
+          readText(range.start, item.end) +
+          " " +
+          readText(range.comment, range.end) +
+          lines.newline(start) +
+          " ".repeat(indent + 2),
+      );
+    } else {
+      let text = head + readText(range.start, range.end);
+      const last = i + (mapping ? 2 : 1) === items.length && at + count === collection.items.length;
+      if (range.foot && !last) text += lines.newline(start);
+      const tail = lastContent(item.value, read);
+      if (!flow && (read(tail) & 255) === 6) {
+        // The entry separator doubles as the last newline of a block scalar.
+        if (range.end === from.bytes.length) {
+          const boundary = protectBlockEnd({ ...from, id: item.value }, origin, {
+            range: [range.end, range.end],
+            text: "",
+          });
+          text = readText(range.start, boundary.range[0]) + boundary.text;
+        } else if (
+          last &&
+          !lines.breakBefore(loc.bytes.length) &&
+          lines.after(collection.items.at(-1)!.end) === loc.bytes.length
+        ) {
+          text += lines.newline(start);
+        }
+      }
+      entries.push(text);
+    }
+  }
+  return { text: entries.join(separator), move };
 }
 
 function blockHeaderEnd(id: number, read: ReadRecord) {
@@ -640,7 +967,139 @@ function inlinePosition(loc: Location) {
 
 function entryStart(loc: Location) {
   if (loc.parent) return loc.read(loc.entry, 24);
+  return propertyStart(loc);
+}
+
+function propertyStart(loc: Location) {
   return loc.read(loc.raw, 4) - Number((loc.read(loc.raw) & 255) === 8);
+}
+
+function collectionStyleEdit(
+  loc: Location,
+  style: CollectionStyle,
+  comments: readonly SourceRange[],
+): SourceEdit {
+  const { id, read, bytes, parent, reader } = loc;
+  const flow = style === "flow";
+  if (!flow && (!read(id, 12) || (parent && read(parent, 8) & 1)))
+    throw new RangeError("Block style requires a non-empty collection outside flow syntax");
+
+  const lines = new SourceLines(bytes, isLegacy(loc.version));
+  let [start, end] = contentRange(id, read);
+  const line = lines.start(start);
+  const newline = lines.newline(line);
+  const entry = entryStart(loc);
+  const ownLine = bytes.subarray(line, start).every((b) => b === 32 || b === 9);
+  const depth = parent ? entry - lines.start(entry) + 2 : 0;
+  const pad = " ".repeat(ownLine && !flow ? start - line : depth);
+  const continuation = newline + pad + "  ";
+  let prefix = "";
+  let after = end;
+  while (bytes[after] === 32 || bytes[after] === 9) after++;
+  const inlineComment = !lines.breakBefore(end) && comments.find(([at]) => at === after);
+  const contentEnd = end;
+  if (flow) {
+    // Keep properties and comments on the collection header in place.
+    const indicator = read(loc.raw, 24);
+    if (
+      parent &&
+      (read(parent) & 255) === 5 &&
+      indicator &&
+      /^[ \t]*\r?\n *$/.test(reader.readText(indicator, start))
+    ) {
+      start = indicator;
+      prefix = " ";
+    }
+    if (inlineComment) end = inlineComment[1];
+    while (lines.breakBefore(end)) end -= lines.breakBefore(end);
+  } else {
+    // Move the collection comment before the block so it cannot merge with
+    // a comment on the last item.
+    if (inlineComment) {
+      prefix = reader.readText(ownLine ? inlineComment[0] : end, inlineComment[1]);
+      end = inlineComment[1];
+    }
+    if (!ownLine) while (bytes[start - 1] === 32 || bytes[start - 1] === 9) start--;
+    if (!ownLine || inlineComment) prefix += newline + pad;
+  }
+
+  // Walk source records rather than resolved JS values so aliases, tags and
+  // scalar spellings survive even when a collection changes delimiters.
+  const notes = comments.filter(([at]) => at >= start && at < (flow ? end : contentEnd));
+  let cursor = 0;
+  function takeComments(before: number, separator: string) {
+    let text = "";
+    while (cursor < notes.length && notes[cursor][0] < before) {
+      text += reader.readText(...notes[cursor++]) + separator;
+    }
+    return text;
+  }
+  function token(raw: number): string {
+    const node = unwrap(raw, read);
+    let props = "";
+    for (let prop = raw; prop !== node; prop = read(prop, 12)) {
+      const anchor = (read(prop) & 255) === 8;
+      props += reader.readText(read(prop, 4) - Number(anchor), read(prop, 8)) + " ";
+    }
+    const kind = read(node) & 255;
+    if (kind === 4 || kind === 5) {
+      const close = read(node, 8) >>> 1;
+      if (close) {
+        const source = reader.readText(read(node, 4), close);
+        if (!/[\r\n]/.test(source)) return props + source;
+      }
+      return props + render(node, true);
+    }
+    const [from, to] = nodeRange(node, read);
+    if (from === to) return props + (builtinTag(raw, read) === "str" ? '""' : "null");
+    const source = reader.readText(from, to);
+    if (kind === 6 || /[\r\n]/.test(source) || (kind === 1 && /[,[\]{}]|:$/.test(source))) {
+      const value = scalarText(node, kind, read, reader.readText, bytes, (message) => {
+        throw new YAMLParseError(message, bytes, from, loc.version);
+      });
+      return props + quote(value);
+    }
+    return props + source;
+  }
+  function render(node: number, inline: boolean): string {
+    const map = (read(node) & 255) === 5;
+    const separator = inline ? continuation : newline + pad;
+    let text = inline ? (map ? "{" : "[") : "";
+    for (let item = read(node, 12); item;) {
+      const raw = map ? read(item, 16) : item;
+      const before = takeComments(read(item, 24), separator);
+      if (before && inline && !text.endsWith(continuation)) text = text.trimEnd() + continuation;
+      text += before;
+      if (map) {
+        const key = token(item);
+        text += key + (key.startsWith("*") ? " : " : ": ");
+      } else if (!inline) text += "- ";
+      text += token(raw);
+      item = read(raw, 16);
+      if (item) {
+        const note = notes[cursor];
+        const inlineNote =
+          note &&
+          note[0] < read(item, 24) &&
+          !bytes.subarray(lines.start(note[0]), note[0]).every((b) => b === 32 || b === 9);
+        if (inline) text += ",";
+        if (inlineNote) text += " " + reader.readText(...notes[cursor++]);
+        text += inline && !inlineNote ? " " : separator;
+      }
+    }
+    if (inline) {
+      const tail = takeComments(node === id ? end : nodeRange(node, read)[1], continuation);
+      if (tail) text += " " + tail;
+      text += map ? "}" : "]";
+    }
+    return text;
+  }
+  let text = prefix + render(id, flow);
+  if (!flow) {
+    const tail = takeComments(read(id, 8) >>> 1, newline + pad);
+    if (tail) text += " " + tail.slice(0, -(newline + pad).length);
+  }
+  return { range: [start, end], text };
 }
 
 function scalarStyleEdit(
@@ -728,9 +1187,75 @@ function quotedReplacement(
   return singleQuote(value.toWellFormed());
 }
 
+function protectBlockEnd(loc: Location, lines: SourceLines, edit: SourceEdit): SourceEdit {
+  const { id, read, bytes } = loc;
+  if (edit.range[0] === bytes.length && !lines.breakBefore(bytes.length)) {
+    // A new separator at EOF would become part of an unterminated block scalar.
+    const tail = lastContent(id, read);
+    if ((read(tail) & 255) === 6 && read(tail, 8) === bytes.length) {
+      const body = read(tail, 12);
+      const lastLine = bytes.subarray(Math.max(body, lines.start(bytes.length)));
+      if (lastLine.some((byte) => byte !== 32)) {
+        const start = read(tail, 4) + 1;
+        const end = blockHeaderEnd(tail, read);
+        const token = new TextDecoder().decode(bytes.subarray(start, end));
+        if (!token.includes("-")) {
+          return {
+            range: [start, bytes.length],
+            text:
+              token.replace("+", "") +
+              "-" +
+              new TextDecoder().decode(bytes.subarray(end)) +
+              edit.text,
+          };
+        }
+      }
+    }
+  }
+  return edit;
+}
+
+function protectPreviousBlock(
+  loc: Location,
+  collection: ReturnType<typeof layout>,
+  lines: SourceLines,
+  edit: SourceEdit,
+) {
+  if (!collection.flow) {
+    const previous = collection.items.find((item) => item.end === edit.range[0]);
+    if (previous) {
+      const tail = lastContent(previous.value, loc.read);
+      if (
+        (loc.read(tail) & 255) === 6 &&
+        loc.bytes.subarray(loc.read(tail, 4), blockHeaderEnd(tail, loc.read)).includes(43)
+      ) {
+        edit.range = [edit.range[0], lines.afterBlankLines(edit.range[1])];
+      }
+    }
+  }
+}
+
+function usesVerbatimTags(loc: Location) {
+  const { read } = loc;
+  for (let directive = loc.directives; directive; directive = read(directive, 16)) {
+    if (loc.reader.readText(read(directive, 4), read(directive, 8)) === "!!") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isMappingKey(loc: Location) {
+  return loc.entry === loc.raw && loc.parent !== 0 && (loc.read(loc.parent) & 255) === 5;
+}
+
+class AliasReference {
+  constructor(readonly name: string) {}
+}
+
 function setEdit(
   loc: Location,
-  path: readonly (string | number)[],
+  path: NodePath,
   value: unknown,
   pendingStyle?: Scalar["style"],
 ): SourceEdit | undefined {
@@ -765,18 +1290,16 @@ function setEdit(
   const anchorName = anchor
     ? new TextDecoder().decode(bytes.subarray(read(anchor, 4), read(anchor, 8)))
     : "";
-  let verbatim = false;
-  for (let directive = loc.directives; directive; directive = read(directive, 16)) {
-    if (loc.reader.readText(read(directive, 4), read(directive, 8)) === "!!") {
-      verbatim = true;
-      break;
-    }
-  }
   const quoted =
     existing && !empty && typeof value === "string"
       ? quotedReplacement(value, pendingStyle ?? scalarStyle(kind, bytes[read(id, 4)]), loc, lines)
       : undefined;
-  let text = quoted ?? stringifyFragment(value, version, loc.sourceText, anchorName, verbatim);
+  const keyNode = isMappingKey(loc);
+  let text =
+    value instanceof AliasReference
+      ? "*" + value.name + (keyNode ? " " : "")
+      : (quoted ??
+        stringifyFragment(value, version, loc.sourceText, anchorName, usesVerbatimTags(loc)));
   if (loc.ordered?.alias) return { range: aliasRange(id, read), text };
   if (loc.ordered?.implicit) {
     const end = nodeRange(id, read)[1];
@@ -791,30 +1314,7 @@ function setEdit(
     const segment = path[loc.depth];
     const key = kind === 5 ? stringifyFragment(segment, version) : undefined;
     const edit = insertEntry(layout(id, read), text, lines, key);
-    if (edit.range[0] === bytes.length && !lines.breakBefore(bytes.length)) {
-      // A new separator at EOF would become part of an unterminated block scalar.
-      const tail = lastContent(id, read);
-      if ((read(tail) & 255) === 6 && read(tail, 8) === bytes.length) {
-        const body = read(tail, 12);
-        const lastLine = bytes.subarray(Math.max(body, lines.start(bytes.length)));
-        if (lastLine.some((byte) => byte !== 32)) {
-          const start = read(tail, 4) + 1;
-          const end = blockHeaderEnd(tail, read);
-          const token = new TextDecoder().decode(bytes.subarray(start, end));
-          if (!token.includes("-")) {
-            return {
-              range: [start, bytes.length],
-              text:
-                token.replace("+", "") +
-                "-" +
-                new TextDecoder().decode(bytes.subarray(end)) +
-                edit.text,
-            };
-          }
-        }
-      }
-    }
-    return edit;
+    return protectBlockEnd(loc, lines, edit);
   }
   let [start, end] = contentRange(id, read);
   // Keep the original anchor in the source, including its position relative to comments.
@@ -832,7 +1332,7 @@ function setEdit(
     const last = anchor && read(anchor, 12) === id ? anchor : tag;
     start = end = read(last, 8);
     if (last === anchor) text = " " + text;
-  } else if (empty && loc.parent) {
+  } else if (empty && loc.parent && !keyNode) {
     const mapping = (read(loc.parent) & 255) === 5;
     const indicator = read(loc.raw, 24);
     start = end = mapping
@@ -870,15 +1370,94 @@ function setEdit(
   return checkAliases(loc, { range: [start, end], text }, anchor);
 }
 
+function propertyId(loc: Location, kind: number) {
+  for (let id = loc.raw; id !== loc.id; id = loc.read(id, 12)) {
+    if ((loc.read(id) & 255) === kind) return id;
+  }
+  return 0;
+}
+
+function propertyToken(loc: Location, kind: number) {
+  const id = propertyId(loc, kind);
+  if (id) return loc.reader.readText(loc.read(id, 4), loc.read(id, 8));
+}
+
+function validateName(name: string) {
+  if (!name || /[\s\p{Cc},[\]{}]/u.test(name)) throw new RangeError("Invalid anchor name");
+}
+
+function propertyEdits(loc: Location, kind: 8 | 10, token: string | null): SourceEdit[] {
+  const { read, reader, id, raw, bytes } = loc;
+  const type = read(id) & 255;
+  if (type === 9 || loc.ordered?.implicit) throw new TypeError("This node cannot carry properties");
+  const existing = propertyId(loc, kind);
+  if (propertyToken(loc, kind) === (token ?? undefined)) return [];
+  const edits: SourceEdit[] = [];
+  if (kind === 8 && token !== null) {
+    validateName(token);
+    visitReferences(loc, (node, type) => {
+      if (type === 8 && reader.readText(read(node, 4), read(node, 8)) === token)
+        throw new RangeError("Duplicate anchor name");
+      if (type === 9 && read(node, 4) === existing)
+        edits.push({ range: aliasRange(node, read), text: "*" + token });
+    });
+    token = "&" + token;
+  } else if (token !== null && !/^!(?:<[^<>\s]+>|[^\s,[\]{}]*)$/u.test(token)) {
+    throw new RangeError("Expected an explicit YAML tag");
+  }
+  if (existing) {
+    let start = read(existing, 4) - Number(kind === 8);
+    let end = read(existing, 8);
+    if (token === null) {
+      const lines = new SourceLines(bytes, isLegacy(loc.version));
+      if (lines.breakAt(end) || end === bytes.length) {
+        if (start === lines.start(start)) end += lines.breakAt(end);
+        else if (bytes[start - 1] === 32) start--;
+      } else {
+        while (bytes[end] === 32 || bytes[end] === 9) end++;
+      }
+      return [checkAliases(loc, { range: [start, end], text: "" })];
+    }
+    edits.unshift({ range: [start, end], text: token });
+    return edits;
+  }
+  const start = propertyStart(loc);
+  const block = (type === 4 || type === 5) && !(read(id, 8) & 1);
+  if (raw === id && block) {
+    const lines = new SourceLines(bytes, isLegacy(loc.version));
+    if (loc.parent && !isMappingKey(loc)) {
+      const at = (read(loc.parent) & 255) === 5 ? read(raw, 24) : entryStart(loc) + 1;
+      if (at && lines.start(start) >= at) return [{ range: [at, at], text: " " + token }];
+    }
+    const indent = " ".repeat(start - lines.start(start));
+    return [{ range: [start, start], text: token + lines.newline(start) + indent }];
+  }
+  if (raw === id && type === 1 && start === read(id, 8)) {
+    const at = documentNodeRange(loc)[0];
+    const prefix = bytes[at - 1] === 32 ? "" : " ";
+    return [{ range: [at, at], text: prefix + token + (bytes[at] === 35 ? " " : "") }];
+  }
+  return [{ range: [start, start], text: token + " " }];
+}
+
+function visitReferences(loc: Location, callback: (node: number, kind: number) => void) {
+  const { read } = loc;
+  visit(loc.docRoot);
+  function visit(id: number) {
+    const kind = read(id) & 255;
+    if (kind === 8 || kind === 9) callback(id, kind);
+    if (kind === 8 || kind === 10) visit(read(id, 12));
+    else if (kind === 4 || kind === 5) {
+      for (let child = read(id, 12); child; child = read(child, 16)) visit(child);
+    }
+  }
+}
+
 function checkAliases(loc: Location, edit: SourceEdit, retainedAnchor = 0) {
   const [start, end] = edit.range;
   if (!loc.bytes.subarray(start, end).includes(38)) return edit;
   const { read } = loc;
-  visit(loc.docRoot);
-  return edit;
-
-  function visit(id: number) {
-    const kind = read(id) & 255;
+  visitReferences(loc, (id, kind) => {
     if (kind === 9) {
       const alias = read(id, 8) - 1;
       const target = read(id, 4);
@@ -890,11 +1469,9 @@ function checkAliases(loc: Location, edit: SourceEdit, retainedAnchor = 0) {
         anchor < end
       )
         throw new RangeError("Cannot remove an anchor referenced outside the edit");
-    } else if (kind === 8 || kind === 10) visit(read(id, 12));
-    else if (kind === 4 || kind === 5) {
-      for (let child = read(id, 12); child; child = read(child, 16)) visit(child);
     }
-  }
+  });
+  return edit;
 }
 
 // Empty nodes may point at the next token after whitespace and comments.
@@ -907,24 +1484,33 @@ function contentRange(id: number, read: ReadRecord): SourceRange {
   return [entries.start, entries.items.at(-1)!.end];
 }
 
+function entryLayout(entry: number, raw: number, mapping: boolean, read: ReadRecord) {
+  const value = unwrap(raw, read);
+  const [start, end] = contentRange(value, read);
+  const indicator = read(entry, 24);
+  const empty = start === end && (read(value) & 255) === 1;
+  let emptyEnd = mapping ? read(raw, 24) || nodeRange(unwrap(entry, read), read)[1] : indicator + 1;
+  if (empty) {
+    for (let property = raw; property !== value; property = read(property, 12)) {
+      emptyEnd = read(property, 8);
+    }
+  }
+  const next = read(raw, 16);
+  return {
+    id: entry,
+    value,
+    start: indicator,
+    end: empty ? emptyEnd : end,
+    sibling: next ? read(next, 24) : undefined,
+  };
+}
+
 function layout(id: number, read: ReadRecord) {
   const mapping = (read(id) & 255) === 5;
   const items = [];
   for (let entry = read(id, 12); entry;) {
     const raw = mapping ? read(entry, 16) : entry;
-    const value = unwrap(raw, read);
-    const [start, end] = contentRange(value, read);
-    const indicator = read(entry, 24);
-    const empty = start === end && (read(value) & 255) === 1;
-    let emptyEnd = mapping
-      ? read(raw, 24) || nodeRange(unwrap(entry, read), read)[1]
-      : indicator + 1;
-    if (empty) {
-      for (let property = raw; property !== value; property = read(property, 12)) {
-        emptyEnd = read(property, 8);
-      }
-    }
-    items.push({ id: entry, value, start: indicator, end: empty ? emptyEnd : end });
+    items.push(entryLayout(entry, raw, mapping, read));
     entry = read(raw, 16);
   }
   const flags = read(id, 8);

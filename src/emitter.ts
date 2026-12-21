@@ -136,14 +136,15 @@ export function stringifyFragment(
   source = "",
   rootAnchor = "",
   verbatim = false,
+  itemSeparator?: string,
 ): string {
-  return emitValue(value, { version }, true, source, rootAnchor, verbatim);
+  return emitValue(value, { version }, itemSeparator ?? true, source, rootAnchor, verbatim);
 }
 
 function emitValue(
   value: unknown,
   options: StringifyOptions | undefined,
-  fragment: boolean,
+  fragment: boolean | string,
   source = "",
   rootAnchor = "",
   verbatim = false,
@@ -225,6 +226,8 @@ function emitValue(
     }
   }
 
+  if (typeof fragment === "string" && root.type === "seq")
+    return root.items.map((item) => inline(item)).join(fragment);
   if (fragment) return inline(root);
   if (options?.version !== undefined) {
     if (version === "1.0") lines.push("--- %YAML:1.0");

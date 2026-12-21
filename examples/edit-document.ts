@@ -7,8 +7,8 @@ const doc = parseDocument(`server:
 `);
 
 const port = doc.get("server")!.get("port")!;
-port.commentBefore = " Local API server";
-port.comment = " HTTP only";
+port.headComment = " Local API server";
+port.lineComment = " HTTP only";
 
 console.log(doc.toString());
 // server:

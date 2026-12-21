@@ -10,7 +10,7 @@ test("numeric mapping keys and their quoted spellings select distinct entries", 
   expect(doc.get("16")?.value).toBe("c");
   expect(doc.get([16])?.range).toStrictEqual([6, 7, 8]);
   expect(doc.get(["0x10"])?.range).toStrictEqual([16, 17, 18]);
-  doc.get("0x10")!.comment = " quoted";
+  doc.get("0x10")!.lineComment = " quoted";
   doc.set("0x10", "new").set(16, "number");
   expect(doc.toString()).toBe('0x10: number\n"0x10": new # quoted\n"16": c\n');
   expect(doc.delete("0x10")).toBe(true);
@@ -196,7 +196,7 @@ test("set creates a live entry and delete removes it on the same document", () =
   doc.set(["server", "port"], 8080);
   expect(doc.has(["server", "port"])).toBe(true);
   const port = doc.get(["server", "port"])!;
-  port.comment = " prod";
+  port.lineComment = " prod";
   doc.set(["server", "port"], 90);
   expect(port.value).toBe(90);
   expect(doc.toString()).toBe("server:\n  host: local\n  port: 90 # prod\n");

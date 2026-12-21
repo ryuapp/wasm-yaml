@@ -8,7 +8,7 @@ test("node ranges use UTF-16 offsets in the current document", () => {
   const node = doc.get("松")!;
   expect(node.range).toStrictEqual([3, 5, 11]);
   node.value = "お寿司";
-  node.comment = " 夕飯";
+  node.lineComment = " 夕飯";
   expect(node.range).toStrictEqual([3, 6, 12]);
   const [start, end, tail] = node.range;
   expect(doc.toString().slice(start, end)).toBe("お寿司");

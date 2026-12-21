@@ -44,16 +44,20 @@ export type ScalarValue = string | number | bigint | boolean | Date | Uint8Array
 export interface NodeProperties {
   tag?: string;
   anchor?: string;
-  commentBefore?: string;
-  comment?: string;
+  headComment?: string;
+  lineComment?: string;
+  footComment?: string;
   /** Inclusive start and exclusive end UTF-8 byte offsets. */
   range?: [number, number];
 }
 
+export type ScalarStyle = "plain" | "single" | "double" | "literal" | "folded";
+export type CollectionStyle = "flow" | "block";
+
 export interface Scalar extends NodeProperties {
   type: "scalar";
   value: ScalarValue;
-  style: "plain" | "single" | "double" | "literal" | "folded";
+  style: ScalarStyle;
 }
 
 export interface Alias extends NodeProperties {

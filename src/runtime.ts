@@ -52,6 +52,35 @@ export interface ParserExports extends WebAssembly.Exports {
   parse(size: number, schema: number, version: number): number;
   parseStream(size: number, schema: number, capture: number, version: number): number;
 }
+export function sourcePosition(bytes: ArrayLike<number>, offset: number, version?: YAMLVersion) {
+  let line = 1;
+  let lineStart = 0;
+  for (let i = 0; i < offset; i++) {
+    if (bytes[i] === 13 || (bytes[i] === 10 && bytes[i - 1] !== 13)) line++;
+    if (bytes[i] === 10 || bytes[i] === 13) lineStart = i + 1;
+    if (isLegacy(version)) {
+      const length =
+        bytes[i] === 0xc2 && bytes[i + 1] === 0x85
+          ? 2
+          : bytes[i] === 0xe2 &&
+              bytes[i + 1] === 0x80 &&
+              (bytes[i + 2] === 0xa8 || bytes[i + 2] === 0xa9)
+            ? 3
+            : 0;
+      if (length && i + length <= offset) {
+        line++;
+        lineStart = i + length;
+        i += length - 1;
+      }
+    }
+  }
+  let column = 1;
+  for (let i = lineStart; i < offset; i++) {
+    if ((bytes[i] & 0xc0) !== 0x80) column++;
+  }
+  return { line, column };
+}
+
 export class YAMLParseError extends SyntaxError {
   readonly byteOffset: number;
   readonly line: number;
@@ -60,31 +89,9 @@ export class YAMLParseError extends SyntaxError {
     super(message);
     this.name = "YAMLParseError";
     this.byteOffset = offset;
-    this.line = 1;
-    let lineStart = 0;
-    for (let i = 0; i < offset; i++) {
-      if (bytes[i] === 13 || (bytes[i] === 10 && bytes[i - 1] !== 13)) this.line++;
-      if (bytes[i] === 10 || bytes[i] === 13) lineStart = i + 1;
-      if (isLegacy(version)) {
-        const length =
-          bytes[i] === 0xc2 && bytes[i + 1] === 0x85
-            ? 2
-            : bytes[i] === 0xe2 &&
-                bytes[i + 1] === 0x80 &&
-                (bytes[i + 2] === 0xa8 || bytes[i + 2] === 0xa9)
-              ? 3
-              : 0;
-        if (length && i + length <= offset) {
-          this.line++;
-          lineStart = i + length;
-          i += length - 1;
-        }
-      }
-    }
-    this.column = 1;
-    for (let i = lineStart; i < offset; i++) {
-      if ((bytes[i] & 0xc0) !== 0x80) this.column++;
-    }
+    const position = sourcePosition(bytes, offset, version);
+    this.line = position.line;
+    this.column = position.column;
   }
 }
 
@@ -660,9 +667,15 @@ export function recordReader(
   return (id: number, offset = 0) => records.getUint32(id * recordSize + offset, true);
 }
 
+/** A physical child slot, independent of the resolved mapping key. */
+export class ChildSlot {
+  constructor(readonly index: number) {}
+}
+export type NodePath = readonly (string | number | ChildSlot)[];
+
 export interface PathReader {
   readText: ReturnType<typeof createTextReader>;
-  sequenceItems(id: number, through: number): readonly number[];
+  childIds(id: number, through: number): readonly number[];
 }
 
 // The parser has validated each group and removed digit separators.
@@ -806,7 +819,7 @@ export function materialize(
   root: number,
   options: ReturnType<typeof parseOptions>,
   directives: number,
-  lookup?: { path: readonly (string | number)[]; reader: PathReader },
+  lookup?: { path: NodePath; reader: PathReader },
   stream?: MappingStream,
 ) {
   const path = lookup?.path;
@@ -1647,6 +1660,10 @@ export function materialize(
   for (let i = 0; i < selectedPath.length; i++) {
     const key = selectedPath[i];
     const node = dereference(ref);
+    if (key instanceof ChildSlot) {
+      ref = { id: lookup.reader.childIds(node.id, key.index)[key.index], prefix: node.prefix };
+      continue;
+    }
     if (node.explicit === tagUri.set) return undefined;
     if (node.explicit === tagUri.omap) {
       const hit = findOrderedEntry(
@@ -1667,7 +1684,7 @@ export function materialize(
       if (!hit) return undefined;
       ref = hit;
     } else if (node.tag === 4 && typeof key === "number" && Number.isSafeInteger(key) && key >= 0) {
-      const item = lookup.reader.sequenceItems(node.id, key)[key];
+      const item = lookup.reader.childIds(node.id, key)[key];
       if (!item) return undefined;
       ref = { id: item, prefix: node.prefix };
       if (node.explicit === tagUri.pairs && dereference(ref).tag !== 5) {
