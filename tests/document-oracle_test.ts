@@ -17,7 +17,8 @@ test("deletion preserves the preceding scalar across collection and line boundar
             .replaceAll("\n", newline);
           const doc = yaml.parseDocument(input);
           const before = doc.getValue([path[0] === 1 ? 0 : "a"]);
-          const output = doc.unset(path).toString();
+          expect(doc.delete(path)).toBe(true);
+          const output = doc.toString();
           expect(yaml.parse(output)).toStrictEqual(
             path[0] === 1 ? [before, 3] : { a: before, c: 3 },
           );
@@ -70,11 +71,11 @@ test("ordered maps use keys for reading, editing, insertion and deletion", () =>
     doc.set(["nested", "port"], 80);
     expected.set("nested", { port: 80 });
     verify();
-    doc.unset(["nested", "port"]);
+    doc.delete(["nested", "port"]);
     expected.set("nested", {});
     verify();
     for (const key of [0, "nested", 1]) {
-      doc.unset(key);
+      doc.delete(key);
       expected.delete(key);
       verify();
     }
@@ -82,7 +83,7 @@ test("ordered maps use keys for reading, editing, insertion and deletion", () =>
   const bare = yaml.parseDocument("!!omap [name, .nan: old]");
   expect(bare.get("name")!.value).toBeNull();
   expect(bare.get("name")!.style).toBeUndefined();
-  expect(bare.rangeAt(["name"])).toStrictEqual([12, 12]);
+  expect(bare.get(["name"])?.range).toStrictEqual([12, 12, 12]);
   bare.set("name", "demo").set(NaN, "new");
   expect(bare.getValue([])).toStrictEqual(
     new Map<string | number, string>([
@@ -108,7 +109,8 @@ test("legacy merge directives never shadow an editable literal key", () => {
       doc.set("<<", "new");
       expect(doc.toString()).toBe(base + literal + ": new # key\n");
       expect(doc.getValue([])).toStrictEqual({ a: 1, "<<": "new" });
-      expect(doc.unset("<<").toString()).toBe(base);
+      expect(doc.delete("<<")).toBe(true);
+      expect(doc.toString()).toBe(base);
       expect(doc.get("<<")).toBeUndefined();
       doc.set("<<", "added");
       expect(doc.getValue([])).toStrictEqual({ a: 1, "<<": "added" });
@@ -314,11 +316,11 @@ test("removal preserves separated comments and compact collection parents", () =
   const flow = yaml.parseDocument(
     "bucket: [one, # keep\n  # detached\n\n  # before two\n  two  # inline two\n  ]\n",
   );
-  flow.unset(["bucket", 1]);
+  flow.delete(["bucket", 1]);
   expect(flow.toString()).toBe("bucket: [one, # keep\n  # detached\n\n  ]\n");
 
   const compact = yaml.parseDocument("- name: demo # remove\n- keep\n");
-  compact.unset([0, "name"]);
+  compact.delete([0, "name"]);
   expect(compact.toString()).toBe("- {}\n- keep\n");
 });
 
@@ -355,7 +357,7 @@ test("map and sequence edits keep comments attached to the surviving entries", (
                   bucket.set(path, "変更");
                   entry.value = "変更";
                 } else {
-                  bucket.unset(path);
+                  bucket.delete(path);
                   entries.splice(index, 1);
                 }
               }

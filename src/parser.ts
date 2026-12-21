@@ -3,6 +3,7 @@ import {
   builtinTag,
   copyScanBuffer,
   createParserInstance,
+  createStringOffset,
   createTextReader,
   findMappingKey,
   findOrderedEntry,
@@ -63,9 +64,12 @@ function asPath(key: DocumentPath) {
 }
 
 export interface DocumentNode {
+  /** Half-open UTF-16 offsets in the current document. nodeEnd includes trailing comments. */
+  readonly range: readonly [start: number, valueEnd: number, nodeEnd: number];
   get(key: string | number): DocumentNode | undefined;
   set(key: string | number, value: unknown): this;
-  unset(key: string | number): this;
+  has(key: string | number): boolean;
+  delete(key: string | number): boolean;
   value: unknown;
   get comment(): string | undefined;
   set comment(value: string | null | undefined);
@@ -170,7 +174,8 @@ export class YAMLDocument {
     // Each immutable snapshot owns its index. Only record IDs up to the
     // furthest requested item are kept; values are still decoded on demand.
     let sequences: Map<number, number[]>;
-    const reader: PathReader = {
+    const reader: Location["reader"] = {
+      offset: scan.offsets ? createStringOffset(buffer, scan.offsets) : (pos) => pos,
       readText,
       sequenceItems(id, through) {
         sequences ??= new Map();
@@ -331,16 +336,6 @@ export class YAMLDocument {
     );
   }
 
-  /** Look up a node's UTF-8 byte range without advancing the event iterator. */
-  rangeAt(path: readonly (string | number)[]): SourceRange | undefined {
-    this.#ensureScanned();
-    const loc = this.#lookup(path);
-    if (loc.id && loc.depth === path.length) {
-      const range = nodeRange(loc.id, loc.read);
-      return loc.ordered?.implicit ? [range[1], range[1]] : range;
-    }
-  }
-
   /** Set or create a value in this document. */
   set(key: DocumentPath, value: unknown): this {
     const path = asPath(key);
@@ -355,13 +350,17 @@ export class YAMLDocument {
     return this;
   }
 
-  /** Return a live handle to the node at a source path. */
-  get(key: DocumentPath): DocumentNode | undefined {
-    const path = [...asPath(key)];
+  /** Check whether a path exists, including entries with null values. */
+  has(key: DocumentPath): boolean {
+    const path = asPath(key);
     if (this.#pending || this.#layoutEdit) this.#ensureScanned();
     const first = this.#lookup(path);
-    if (!first.id || first.depth !== path.length) return undefined;
-    return YAMLDocument.#node(this, path);
+    return first.id !== 0 && first.depth === path.length;
+  }
+
+  /** Return a live handle to the node at a source path. */
+  get(key: DocumentPath): DocumentNode | undefined {
+    return this.has(key) ? YAMLDocument.#node(this, [...asPath(key)]) : undefined;
   }
 
   static #node(doc: YAMLDocument, path: readonly (string | number)[]): DocumentNode {
@@ -428,6 +427,13 @@ export class YAMLDocument {
           .join("\n");
     }
     return {
+      get range(): DocumentNode["range"] {
+        doc.#flush();
+        const loc = current();
+        const { offset } = loc.reader;
+        const [start, end, tail] = documentNodeRange(loc);
+        return [offset(start), offset(end), offset(tail)];
+      },
       get(key) {
         current();
         return doc.get([...path, key]);
@@ -437,10 +443,13 @@ export class YAMLDocument {
         doc.set([...path, key], value);
         return this;
       },
-      unset(key) {
+      has(key) {
         current();
-        doc.unset([...path, key]);
-        return this;
+        return doc.has([...path, key]);
+      },
+      delete(key) {
+        current();
+        return doc.delete([...path, key]);
       },
       get value() {
         const pending = doc.#edits.get(`${current().id}:value`);
@@ -542,13 +551,16 @@ export class YAMLDocument {
     };
   }
 
-  /** Remove the selected entry from this document. */
-  unset(key: DocumentPath): this {
+  /** Remove an entry and return whether it existed. Deleting the root sets it to null. */
+  delete(key: DocumentPath): boolean {
     const path = asPath(key);
     this.#ensureScanned();
     const loc = this.#lookup(path);
-    if (!loc.id || loc.depth !== path.length) return this;
-    if (!loc.parent) return this.set([], null);
+    if (!loc.id || loc.depth !== path.length) return false;
+    if (!loc.parent) {
+      this.set([], null);
+      return true;
+    }
     const { parent, entry } = loc.ordered ?? loc;
     const collection = layout(parent, loc.read);
     const lines = new SourceLines(loc.bytes, isLegacy(loc.version));
@@ -566,7 +578,7 @@ export class YAMLDocument {
       }
     }
     this.#layoutEdit = checkAliases(loc, edit);
-    return this;
+    return true;
   }
 
   events() {
@@ -579,7 +591,7 @@ type ReadRecord = (id: number, offset?: number) => number;
 
 interface Location {
   ordered?: { parent: number; entry: number; implicit: boolean; alias: boolean };
-  reader: PathReader;
+  reader: PathReader & { offset: (pos: number) => number };
   directives: number;
   docRoot: number;
   sourceText: string;
@@ -933,6 +945,80 @@ function aliasRange(id: number, read: ReadRecord): SourceRange {
   const target = read(id, 4);
   const start = read(id, 8) - 1;
   return [start, start + 1 + read(target, 8) - read(target, 4)];
+}
+
+// Work in byte offsets until the three boundaries are known. A block collection
+// ends with its last child's trailing trivia, not with the last scalar token.
+function documentNodeRange(loc: Location): readonly [number, number, number] {
+  const { bytes, read } = loc;
+  const lines = new SourceLines(bytes, isLegacy(loc.version));
+  function spaces(at: number) {
+    while (bytes[at] === 32 || bytes[at] === 9) at++;
+    return at;
+  }
+  function trailing(at: number, parent: number) {
+    if (!parent || read(parent, 8) & 1) return at;
+    const start = read(parent, 4);
+    const indent = start - lines.start(start);
+    let end = at;
+    while (at < bytes.length) {
+      const next = spaces(at);
+      if (bytes[next] === 35 && next - at > indent) {
+        at = lines.after(next);
+        end = at;
+      } else if (lines.breakAt(next)) at = next + lines.breakAt(next);
+      else break;
+    }
+    return end;
+  }
+  function range(raw: number, parent: number): readonly [number, number, number] {
+    const id = unwrap(raw, read);
+    const kind = read(id) & 255;
+    if (kind === 4 || kind === 5) {
+      const flags = read(id, 8);
+      if (!(flags & 1)) {
+        let last = read(id, 12);
+        while (read(last, 16)) last = read(last, 16);
+        const end = range(last, id)[2];
+        return [read(id, 4), end, trailing(end, parent)];
+      }
+    }
+    let [start, end] = nodeRange(id, read);
+    if (kind === 6) {
+      // Except for keep-chomp, trailing blank lines belong to the surrounding document.
+      if (((read(id) >>> 16) & 255) !== 43) {
+        const body = read(id, 12);
+        const indent = read(id, 20);
+        while (end > body) {
+          const last = end - lines.breakBefore(end);
+          let at = last;
+          while (last - at < indent && bytes[at - 1] === 32) at--;
+          if (at <= body || !lines.breakBefore(at)) break;
+          end = at;
+        }
+      }
+      return [start, end, end];
+    }
+    if (start === end) {
+      let at = read(raw, 24);
+      if (!parent) {
+        at = lines.start(0);
+        while (at < bytes.length && bytes[at] !== 45) at = lines.after(at + 1);
+        at = Math.min(at + 3, bytes.length);
+      } else if ((read(parent) & 255) === 4) at++;
+      for (let prop = raw; prop !== id; prop = read(prop, 12)) at = read(prop, 8);
+      start = end = spaces(at);
+      return [start, end, trailing(bytes[end] === 35 ? lines.after(end) : end, parent)];
+    }
+    const at = spaces(end);
+    const tail = bytes[at] === 35 ? lines.after(at) : at + lines.breakAt(at);
+    return [start, end, trailing(tail, parent)];
+  }
+  if (loc.ordered?.implicit) {
+    const end = nodeRange(loc.id, read)[1];
+    return [end, end, end];
+  }
+  return range(loc.raw, loc.parent);
 }
 
 function nodeRange(id: number, read: ReadRecord): SourceRange {

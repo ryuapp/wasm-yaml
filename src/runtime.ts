@@ -625,9 +625,9 @@ export function plainType(text: string, schema: Schema | "legacy") {
   if (jsonNumber.test(text)) return "float";
 }
 
-export function createTextReader(buffer: ArrayBuffer, offsets: number, sourceText: string) {
+export function createStringOffset(buffer: ArrayBuffer, offsets: number) {
   const index = new DataView(buffer, offsets);
-  function stringOffset(pos: number) {
+  return (pos: number) => {
     const block = (pos >>> 5) * 8;
     const preceding = index.getUint32(block, true);
     // Count only the correction bits strictly before the position in this block.
@@ -636,10 +636,13 @@ export function createTextReader(buffer: ArrayBuffer, offsets: number, sourceTex
     mask = (mask & 0x33333333) + ((mask >>> 2) & 0x33333333);
     const count = Math.imul((mask + (mask >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
     return pos - preceding - count;
-  }
-  return offsets
-    ? (start: number, end: number) => sourceText.slice(stringOffset(start), stringOffset(end))
-    : (start: number, end: number) => sourceText.slice(start, end);
+  };
+}
+
+export function createTextReader(buffer: ArrayBuffer, offsets: number, sourceText: string) {
+  if (!offsets) return (start: number, end: number) => sourceText.slice(start, end);
+  const stringOffset = createStringOffset(buffer, offsets);
+  return (start: number, end: number) => sourceText.slice(stringOffset(start), stringOffset(end));
 }
 
 export function copyScanBuffer(parser: ParserExports, size: number, offsets: number) {

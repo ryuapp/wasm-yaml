@@ -190,7 +190,7 @@ test("scalar writes share a scan and pending values are visible across handles",
 
   host.value = null;
   port.value = false;
-  expect(doc.rangeAt(["server", "port"])).toEqual([16, 21]);
+  expect(doc.get(["server", "port"])?.range).toEqual([16, 21, 29]);
   expect(scans).toBe(3);
   doc.get("server")!.value = { enabled: true };
   expect(doc.get(["server", "enabled"])!.value).toBe(true);

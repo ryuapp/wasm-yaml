@@ -8,12 +8,13 @@ test("numeric mapping keys and their quoted spellings select distinct entries", 
   expect(doc.get(16)?.value).toBe("a");
   expect(doc.get("0x10")?.value).toBe("b");
   expect(doc.get("16")?.value).toBe("c");
-  expect(doc.rangeAt([16])).toStrictEqual([6, 7]);
-  expect(doc.rangeAt(["0x10"])).toStrictEqual([16, 17]);
+  expect(doc.get([16])?.range).toStrictEqual([6, 7, 8]);
+  expect(doc.get(["0x10"])?.range).toStrictEqual([16, 17, 18]);
   doc.get("0x10")!.comment = " quoted";
   doc.set("0x10", "new").set(16, "number");
   expect(doc.toString()).toBe('0x10: number\n"0x10": new # quoted\n"16": c\n');
-  doc.unset("0x10").unset(16);
+  expect(doc.delete("0x10")).toBe(true);
+  expect(doc.delete(16)).toBe(true);
   expect(doc.toString()).toBe('"16": c\n');
   doc.set(16, "added");
   expect(doc.getValue([16])).toBe("added");
@@ -29,11 +30,11 @@ test("document paths resolve scalar tags, NaN and projected keys consistently", 
   expect(row.get(NaN)?.value).toBe("c");
   expect(row.get("")?.value).toBe("d");
   expect(row.get("true")?.value).toBe("e");
-  row.set(16, "number").unset(NaN);
+  row.set(16, "number").delete(NaN);
   expect(doc.toString()).toBe('rows: [{!!int "16": number, !!str 16: b, ~: d, True: e}]');
   const projected = yaml.parseDocument('~: first\n"": second\n');
   expect(projected.get("")?.value).toBe("second");
-  projected.unset("");
+  projected.delete("");
   expect(projected.toString()).toBe("~: first\n");
   const alias = yaml.parseDocument("key: &k abc\n*k : old\n0x10: last\n");
   expect(alias.get("abc")).toBeUndefined();
@@ -79,14 +80,15 @@ test("edited parsers have independent cursors and use offsets from their own sou
   const original = yaml.parseDocument("a: 1\nb: 2 # keep\n");
   const cursor = original.events();
   expect(cursor.next().value?.type).toBe("stream-start");
-  expect(original.rangeAt(["b"])).toStrictEqual([8, 9]);
+  expect(original.get(["b"])?.range).toStrictEqual([8, 9, 17]);
   const edited = original.set(["a"], "longer");
   expect(edited.events().next().value?.type).toBe("stream-start");
   expect(cursor.next().value?.type).toBe("document-start");
   expect(edited).toBe(original);
-  expect(edited.rangeAt(["b"])).toStrictEqual([13, 14]);
+  expect(edited.get(["b"])?.range).toStrictEqual([13, 14, 22]);
   expect(edited.comments).toStrictEqual([[15, 21]]);
-  expect(edited.unset(["a"]).toString()).toBe("b: 2 # keep\n");
+  expect(edited.delete(["a"])).toBe(true);
+  expect(edited.toString()).toBe("b: 2 # keep\n");
   expect(original.toString()).toBe("b: 2 # keep\n");
 });
 
@@ -105,7 +107,7 @@ test("edits preserve alias targets and reject deleting an anchor still in use", 
   const replacement = sequence(doc.replacement);
   expect(replacement[0]).toBe(doc.replacement);
   expect(replacement[1]).toBe(replacement[2]);
-  expect(() => parser.unset(["base"])).toThrow(RangeError);
+  expect(() => parser.delete(["base"])).toThrow(RangeError);
 });
 
 const cases: [string, (string | number)[], unknown, unknown][] = [
@@ -151,10 +153,9 @@ for (const [source, path, value, expected] of cases) {
   test(`edit ${JSON.stringify(path)} in ${JSON.stringify(source)}`, () => {
     using yaml = new YAML();
     const parser = yaml.parseDocument(source);
-    const edit = value === undefined ? parser.unset(path) : parser.set(path, value);
-    expect(edit).toBeTruthy();
-    const result = edit.toString();
-    expect(edit).toBe(parser);
+    if (value === undefined) expect(parser.delete(path)).toBe(true);
+    else expect(parser.set(path, value)).toBe(parser);
+    const result = parser.toString();
     expect(yaml.parse(result), result).toStrictEqual(expected);
   });
 }
@@ -165,14 +166,14 @@ test("edit preserves unaffected source bytes and uses original document offsets"
     "\uFEFF名前: 値\r\n---\r\nserver:\r\n  host: local # keep\r\n  port: 80 # remove\r\n";
   const bytes = new TextEncoder().encode(source);
   const [parser, second] = yaml.parseAllDocuments(bytes);
-  const edit = second.unset(["server", "port"]);
-  expect(edit).toBeTruthy();
+  expect(second.delete(["server", "port"])).toBe(true);
   const expected = source.replace("  port: 80 # remove\r\n", "");
-  expect(parser.toString() + edit.toString()).toBe(expected);
+  expect(parser.toString() + second.toString()).toBe(expected);
   expect(bytes).toStrictEqual(new TextEncoder().encode(source));
   expect(parser.events().next().value?.type).toBe("stream-start");
   const unchanged = parser.toString();
-  expect(parser.unset(["missing"]).toString()).toBe(unchanged);
+  expect(parser.delete(["missing"])).toBe(false);
+  expect(parser.toString()).toBe(unchanged);
   expect(parser.set(["名前", "nested"], 1).toString()).toBe(unchanged);
 });
 
@@ -180,28 +181,31 @@ test("legacy line breaks preserve neighboring entries", () => {
   using yaml = new YAML();
   const source = "a: 1\u0085b: 2\u0085c: 3\u0085";
   const parser = yaml.parseDocument(source, { version: "1.1" });
-  const removed = parser.unset(["b"]);
-  expect(removed.toString()).toBe("a: 1\u0085c: 3\u0085");
-  const added = removed.set(["d"], 4);
+  expect(parser.delete(["b"])).toBe(true);
+  expect(parser.toString()).toBe("a: 1\u0085c: 3\u0085");
+  const added = parser.set(["d"], 4);
   expect(added.toString()).toBe("a: 1\u0085c: 3\u0085d: 4\u0085");
 });
 
-test("set creates a live entry and unset removes it on the same document", () => {
+test("set creates a live entry and delete removes it on the same document", () => {
   using yaml = new YAML();
   const doc = yaml.parseDocument("server:\n  host: local\n  unused: &empty\n");
-  doc.unset(["server", "unused"]);
+  expect(doc.has(["server", "unused"])).toBe(true);
+  expect(doc.delete(["server", "unused"])).toBe(true);
+  expect(doc.has(["server", "unused"])).toBe(false);
   doc.set(["server", "port"], 8080);
+  expect(doc.has(["server", "port"])).toBe(true);
   const port = doc.get(["server", "port"])!;
   port.comment = " prod";
   doc.set(["server", "port"], 90);
   expect(port.value).toBe(90);
   expect(doc.toString()).toBe("server:\n  host: local\n  port: 90 # prod\n");
-  doc.unset(["server", "port"]);
+  doc.delete(["server", "port"]);
   expect(doc.get(["server", "port"])).toBeUndefined();
   expect(doc.toString()).toBe("server:\n  host: local\n");
 });
 
-test("nodes set and unset children relative to their own path", () => {
+test("nodes set and delete children relative to their own path", () => {
   using yaml = new YAML();
   const doc = yaml.parseDocument("server:\n  host: local # keep\nports: [80]\n");
   const server = doc.get("server")!;
@@ -211,12 +215,18 @@ test("nodes set and unset children relative to their own path", () => {
   expect(port?.value).toBe(8080);
   port!.value = 443;
   expect(server.get("port")?.value).toBe(443);
-  server.unset("port");
+  expect(server.has("port")).toBe(true);
+  expect(server.delete("port")).toBe(true);
+  expect(server.has("port")).toBe(false);
+  expect(server.delete("port")).toBe(false);
   expect(server.get("port")).toBeUndefined();
-  doc.get("ports")!.set(1, 443).unset(0);
+  const ports = doc.get("ports")!;
+  expect(ports.set(1, 443).delete(0)).toBe(true);
+  expect(ports.has(0)).toBe(true);
+  expect(ports.has(1)).toBe(false);
   expect(doc.get("ports")?.get(0)?.value).toBe(443);
   expect(doc.toString()).toBe("server:\n  host: local # keep\nports: [443]\n");
-  doc.unset("server");
+  doc.delete("server");
   expect(() => server.set("port", 80)).toThrow(/no longer exists/);
   doc.set("server", {});
   doc.get("server")!.set("port", 90);

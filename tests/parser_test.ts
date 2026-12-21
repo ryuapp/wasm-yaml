@@ -30,14 +30,13 @@ test("document APIs separate stream selection from path edits", () => {
   expect(docs.map((doc) => doc.toString()).join("")).toBe(source);
   expect(docs[0].getValue(["name"])).toBe("---");
   expect(docs[1].getValue(["flag"])).toBe("yes");
-  const range = docs[1].rangeAt(["flag"])!;
-  expect(
-    new TextDecoder().decode(new TextEncoder().encode(docs[1].toString()).subarray(...range)),
-  ).toBe("yes");
+  const [start, end] = docs[1].get("flag")!.range;
+  expect(docs[1].toString().slice(start, end)).toBe("yes");
   const updated = docs[1].set(["flag"], false);
   expect(docs[0].toString() + updated.toString()).toBe(source.replace("flag: yes", "flag: false"));
   expect(docs[1].getValue(["flag"])).toBe(false);
-  expect(updated.unset(["flag"]).getValue(["flag"])).toBe(undefined);
+  expect(updated.delete(["flag"])).toBe(true);
+  expect(updated.getValue(["flag"])).toBe(undefined);
   expect(() => yaml.parseAllDocuments("a")).toThrow(TypeError);
 });
 
@@ -52,8 +51,9 @@ test("sequence lookups can change direction across arrays, documents and edited 
   expect(p.getValue(["左", 999999])).toBe(undefined);
   expect(second.getValue(["左", 0])).toBe("五");
   expect(second.getValue(["左", 1])).toBe(undefined);
-  expect(p.rangeAt(["左", 0])).toStrictEqual([11, 14]);
-  const edited = p.unset(["左", 0]).set(["左", 2], "新");
+  expect(p.get(["左", 0])?.range).toStrictEqual([9, 10, 10]);
+  expect(p.delete(["左", 0])).toBe(true);
+  const edited = p.set(["左", 2], "新");
   expect(edited.getValue(["左"])).toStrictEqual(["一", "二", "新"]);
   expect(edited.getValue(["同", 2])).toBe("新");
   expect(p.getValue(["左", 0])).toBe("一");
@@ -125,14 +125,14 @@ test("parsers from one YAML instance keep their records across reuse and disposa
   expect(() => yaml.parseDocument("")).toThrow(TypeError);
   expect(first.events().find((e) => e.type === "document-start")?.version).toBe("1.1");
   expect(other.events().find((e) => e.type === "document-start")?.version).toBe("1.2");
-  expect(first.rangeAt(["name"])).toStrictEqual([6, 9]);
+  expect(first.get(["name"])?.range).toStrictEqual([6, 9, 17]);
   expect(first.comments).toStrictEqual([[10, 16]]);
   expect(first.toString()).toBe("name: new # keep\n");
-  expect(edited.rangeAt(["name"])).toStrictEqual([6, 9]);
+  expect(edited.get(["name"])?.range).toStrictEqual([6, 9, 17]);
   expect(other.set(["name"], "third").toString()).toBe("name: third");
 });
 
-test("rangeAt selects source bytes by scalar key and sequence index independently of iteration", () => {
+test("node.range selects source text by scalar key and sequence index independently of iteration", () => {
   using yaml = new YAML();
   const bytes = new TextEncoder().encode(
     '名前: 値\r\nservers:\r\n  - {"p\\u006frt": "80", ports: [80, 81]} # local\r\n---\r\nport: 90\r\n',
@@ -141,10 +141,8 @@ test("rangeAt selects source bytes by scalar key and sequence index independentl
   const parser = docs[0];
   function slice(path: (string | number)[], documentIndex = 0) {
     const doc = docs[documentIndex];
-    const range = doc?.rangeAt(path);
-    return (
-      range && new TextDecoder().decode(new TextEncoder().encode(doc.toString()).subarray(...range))
-    );
+    const range = doc?.get(path)?.range;
+    return range && doc.toString().slice(range[0], range[1]);
   }
   expect(slice(["servers", 0, "port"])).toBe('"80"');
   expect(slice(["servers", 0, "ports"])).toBe("[80, 81]");
@@ -160,14 +158,14 @@ test("rangeAt selects source bytes by scalar key and sequence index independentl
   expect(parser.events().next().value?.type).toBe("stream-start");
 });
 
-test("rangeAt selects the alias spelling without traversing its target", () => {
+test("node.range selects the alias spelling without traversing its target", () => {
   using yaml = new YAML();
   const source = "base: &base {port: 80}\nserver: *base\n";
   const parser = yaml.parseDocument(source);
-  const range = parser.rangeAt(["server"])!;
+  const range = parser.get("server")!.range;
   expect(range).toBeTruthy();
-  expect(source.slice(...range)).toBe("*base");
-  expect(parser.rangeAt(["server", "port"])).toBe(undefined);
+  expect(source.slice(range[0], range[1])).toBe("*base");
+  expect(parser.get(["server", "port"])?.range).toBe(undefined);
 });
 
 test("parser helpers share one cursor and own the scanned input", () => {

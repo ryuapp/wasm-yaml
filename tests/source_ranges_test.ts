@@ -2,6 +2,42 @@ import { expect, test } from "@rstest/core";
 import { YAML } from "wasm-yaml";
 import { applyEdit, SourceLines } from "../src/edits.ts";
 
+test("node ranges use UTF-16 offsets in the current document", () => {
+  using yaml = new YAML();
+  const doc = yaml.parseDocument("松: 🍣 # メモ\n");
+  const node = doc.get("松")!;
+  expect(node.range).toStrictEqual([3, 5, 11]);
+  node.value = "お寿司";
+  node.comment = " 夕飯";
+  expect(node.range).toStrictEqual([3, 6, 12]);
+  const [start, end, tail] = node.range;
+  expect(doc.toString().slice(start, end)).toBe("お寿司");
+  expect(doc.toString().slice(end, tail)).toBe(" # 夕飯\n");
+});
+
+test("node ranges distinguish values from trailing comments and line breaks", () => {
+  using yaml = new YAML();
+  for (const [source, key, range] of [
+    ["a: 1\n\n  # c\nb: 2", "a", [3, 4, 12]],
+    ["a: &empty # x\n", "a", [10, 10, 14]],
+    ["- \n- 2", 0, [2, 2, 2]],
+    ["a: [1 , 2 ] # c\n", "a", [3, 11, 16]],
+    ["a: |-\n  x\n\nb: 2", "a", [3, 10, 10]],
+    ["a: |+\n  test\n\nb: 2", "a", [3, 14, 14]],
+    ["a: |\n  x", "a", [3, 8, 8]],
+    ["a: |\n\n\n", "a", [3, 6, 6]],
+    ["a: |\n  hi\n  \n", "a", [3, 10, 10]],
+    ["a: |\n  hi\n    \n", "a", [3, 15, 15]],
+    ["#hi\n---\n", [], [7, 7, 7]],
+    ["---  #hi\n", [], [5, 5, 9]],
+    ["a:\n  k: 1 # cc\n  # after\nb: 4", "a", [5, 15, 25]],
+    ["a:\n  - foo\n  - bar\nb: 4", "a", [5, 19, 19]],
+    ["'🍣' # comment\r\n", [], [0, 4, 16]],
+  ] as const) {
+    expect(yaml.parseDocument(source).get(key)?.range, source).toStrictEqual(range);
+  }
+});
+
 test("edit ranges must align with UTF-8 boundaries", () => {
   const bytes = new TextEncoder().encode("éx");
   for (const range of [
@@ -30,21 +66,32 @@ test("line boundaries preserve byte order marks and legacy line breaks", () => {
 
 test("source-preserving edits handle implicit pairs, empty anchors and flow comments", () => {
   using yaml = new YAML();
-  expect(yaml.parseDocument("[k: x]").unset([0, "k"]).toString()).toBe("[{}]");
-  expect(yaml.parseDocument("{a: 1 # comma ,\n, b: 2}").unset(["a"]).getValue(["b"])).toBe(2);
-  expect(yaml.parseDocument("{a: 1, # keep\n b: 2}").unset(["b"]).getValue(["a"])).toBe(1);
-  expect(yaml.parseDocument("{a: 1}").unset(["a"]).toString()).toBe("{}");
+  const implicit = yaml.parseDocument("[k: x]");
+  expect(implicit.delete([0, "k"])).toBe(true);
+  expect(implicit.toString()).toBe("[{}]");
+  const comma = yaml.parseDocument("{a: 1 # comma ,\n, b: 2}");
+  expect(comma.delete(["a"])).toBe(true);
+  expect(comma.getValue(["b"])).toBe(2);
+  const comment = yaml.parseDocument("{a: 1, # keep\n b: 2}");
+  expect(comment.delete(["b"])).toBe(true);
+  expect(comment.getValue(["a"])).toBe(1);
+  const flow = yaml.parseDocument("{a: 1}");
+  expect(flow.delete(["a"])).toBe(true);
+  expect(flow.toString()).toBe("{}");
   const empty = yaml.parseDocument("a: &key\n");
   expect(empty.set(["a"], 2).toString()).toBe("a: &key 2\n");
-  expect(empty.unset(["a"]).getValue([]) instanceof Object).toBe(true);
+  expect(empty.delete(["a"])).toBe(true);
+  expect(empty.getValue([]) instanceof Object).toBe(true);
   expect(empty.set(["a", 2], "no").toString()).toBe("{}\n");
   expect(empty.set(["a", 0], "item").getValue(["a"])).toStrictEqual(["item"]);
-  expect(yaml.parseDocument("root").unset([]).getValue([])).toBe(null);
+  const root = yaml.parseDocument("root");
+  expect(root.delete([])).toBe(true);
+  expect(root.getValue([])).toBe(null);
   expect(yaml.parseDocument("---").set([], 3).toString()).toBe("---\n3");
   expect(yaml.parseDocument("---\n...").set([], 3).toString()).toBe("---\n3\n...");
   expect(yaml.parseDocument("").getValue([])).toBe(undefined);
   expect(yaml.parseAllDocuments("abc")[0].getValue([])).toBe("abc");
-  expect(() => yaml.parseDocument('"\\ud800": a').rangeAt(["a"])).toThrow(/Invalid YAML escape/);
+  expect(() => yaml.parseDocument('"\\ud800": a').get(["a"])?.range).toThrow(/Invalid YAML escape/);
 });
 
 test("double-quoted escape values must be Unicode scalar values", () => {

@@ -120,7 +120,7 @@ test("source character restrictions apply to values, comments and quoted content
   expect(yaml.parse('"\\0\\a\\x7F"')).toBe("\0\x07\x7f");
 });
 
-test("wide Unicode byte streams preserve text and UTF-8 document ranges", () => {
+test("wide Unicode byte streams preserve text and UTF-16 document ranges", () => {
   using yaml = new YAML();
   for (const text of ["a: 🐈", "\ufeffa: 🐈", "a: " + "雪".repeat(4096)]) {
     for (const width of [2, 4]) {
@@ -137,8 +137,8 @@ test("wide Unicode byte streams preserve text and UTF-8 document ranges", () => 
             : view.setUint32(i * width, unit, little),
         );
         expect(yaml.parse(bytes)).toStrictEqual(yaml.parse(text));
-        expect(yaml.parseDocument(bytes).rangeAt(["a"])).toStrictEqual(
-          yaml.parseDocument(text).rangeAt(["a"]),
+        expect(yaml.parseDocument(bytes).get(["a"])?.range).toStrictEqual(
+          yaml.parseDocument(text).get(["a"])?.range,
         );
       }
     }
