@@ -1,6 +1,38 @@
 import { record } from "./parsed-value.ts";
 import { expect, test } from "@rstest/core";
-import { YAML, YAMLParseError } from "wasm-yaml";
+import {
+  parse,
+  parseAll,
+  parseAllDocuments,
+  parseDocument,
+  parseEvents,
+  stringify,
+  YAML,
+  YAMLParseError,
+} from "wasm-yaml";
+
+test("standalone parsers accept the same inputs and options as YAML methods", () => {
+  expect(parse(stringify({ name: "demo" }))).toStrictEqual({ name: "demo" });
+  const bytes = new TextEncoder().encode("42");
+  expect(parse(bytes, { integers: "bigint" })).toBe(42n);
+  expect(parseAll("1\n---\n2", { integers: "bigint" })).toStrictEqual([1n, 2n]);
+  expect(() => parse("a: 1\na: 2")).toThrow(YAMLParseError);
+});
+
+test("standalone documents and event iterators remain usable after the call", () => {
+  const options = { version: "1.1" } as const;
+  const events = parseEvents("on", options);
+  const doc = parseDocument("enabled: yes # keep\n", options);
+  const docs = parseAllDocuments("on\n---\noff\n", options);
+  expect(doc.get("enabled")!.value).toBe(true);
+  doc.set("enabled", false);
+  expect(doc.toString()).toBe("enabled: false # keep\n");
+  expect(docs.map((part) => part.getValue([]))).toStrictEqual([true, false]);
+  docs[1].set([], 42);
+  expect(docs[1].getValue([])).toBe(42);
+  using yaml = new YAML(options);
+  expect(events.toArray()).toStrictEqual(yaml.parseEvents("on").toArray());
+});
 
 test("default object mapping, optional nested Map and exact bigint values", () => {
   using yaml = new YAML();

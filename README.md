@@ -11,10 +11,9 @@ npm i wasm-yaml
 ## Usage
 
 ```ts
-import { YAML } from "wasm-yaml";
+import { parse } from "wasm-yaml";
 
-using yaml = new YAML();
-const result = yaml.parse(`
+const result = parse(`
 name: ci
 on:
   push:
@@ -23,6 +22,8 @@ on:
 `);
 console.log(result); // { name: "ci", on: { push: { branches: ["main"] } } }
 ```
+
+`parse`, `parseAll`, `parseDocument`, `parseAllDocuments`, and `parseEvents` create a Wasm instance per call. To reuse an instance across calls, use `using yaml = new YAML()`.
 
 ## License
 

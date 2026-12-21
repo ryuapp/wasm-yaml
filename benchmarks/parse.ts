@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { YAML as BunYAML } from "bun";
 import { load } from "js-yaml";
 import { bench, do_not_optimize, group, run } from "mitata";
-import { YAML } from "wasm-yaml";
+import { parse as parseWasm } from "wasm-yaml";
 import { parse } from "yaml";
 
 const githubRevision = "b92256ce46b5b43d8b43e016c9a8158167a23b0a";
@@ -33,31 +33,19 @@ const parsers = [
   { name: "yaml", parse: (source: string) => parse(source) },
   { name: "js-yaml", parse: (source: string) => load(source) },
   { name: "Bun.YAML", parse: (source: string) => BunYAML.parse(source) },
+  { name: "wasm-yaml", parse: parseWasm },
 ];
-
-function parseWithNewInstance(source: string) {
-  using instance = new YAML();
-  return instance.parse(source);
-}
 
 const source = await readGitHubOpenAPI();
 group(`github (${Buffer.byteLength(source)} bytes)`, () => {
   for (const parser of parsers) {
     bench(parser.name, () => do_not_optimize(parser.parse(source)));
   }
-  bench("wasm-yaml (new per parse)", () => do_not_optimize(parseWithNewInstance(source)));
-  bench("wasm-yaml (reused)", function* () {
-    using instance = new YAML();
-    yield () => do_not_optimize(instance.parse(source));
-  });
 });
 
 await run({ throw: true });
 
-using verificationInstance = new YAML();
 const expected = parse(source);
 for (const parser of parsers.slice(1)) {
   deepStrictEqual(parser.parse(source), expected, parser.name);
 }
-deepStrictEqual(verificationInstance.parse(source), expected, "wasm-yaml (new per parse)");
-deepStrictEqual(verificationInstance.parse(source), expected, "wasm-yaml (reused)");

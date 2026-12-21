@@ -1,7 +1,6 @@
-import { YAML } from "wasm-yaml";
+import { parseDocument } from "wasm-yaml";
 
-using yaml = new YAML();
-const doc = yaml.parseDocument(`server:
+const doc = parseDocument(`server:
   host: localhost
   # Development server
   port: 8080 # HTTP
