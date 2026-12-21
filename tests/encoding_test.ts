@@ -2,6 +2,26 @@ import { expect, test, rs } from "@rstest/core";
 import { encodeBase64 } from "../src/base64.ts";
 import { YAML, YAMLParseError, YAMLWarning } from "wasm-yaml";
 
+test("byte input preserves scalar boundaries across UTF-8 decoding pages", () => {
+  using yaml = new YAML();
+  const encode = (text: string) => new TextEncoder().encode(text);
+  const page = 1 << 15;
+  for (const char of ["x", "é", "松", "🍣"]) {
+    for (let n = 0; n <= encode(char).length; n++) {
+      const prefix = "a".repeat(page - n);
+      const text = prefix + char;
+      expect(yaml.parse(encode(text))).toBe(text);
+      const long = text + "b".repeat(page * 2) + char;
+      const source = long + "\n---\nempty:\nkey: 松🍣\n";
+      expect(yaml.parseAll(encode(source))).toStrictEqual([long, { empty: null, key: "松🍣" }]);
+      const split = " ".repeat(page - n - 1) + char + ": value";
+      expect(yaml.parse(encode(split))).toStrictEqual({ [char]: "value" });
+    }
+  }
+  const malformed = encode("a".repeat(page + 1) + "🍣").subarray(0, -1);
+  expect(() => yaml.parse(malformed)).toThrow(expect.objectContaining({ byteOffset: page + 1 }));
+});
+
 test("double quoted escapes combine only adjacent UTF-16 surrogate pairs", () => {
   using yaml = new YAML();
   const source = '{"\\uD83d\\uDe00":"a\\ud800\\udc00\\udbff\\udfffb"}';

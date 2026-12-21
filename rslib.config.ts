@@ -6,18 +6,12 @@ export default defineConfig({
   source: {
     entry: {
       index: "./src/index.ts",
-      "node-worker": "./src/node-worker.ts",
-      "scan-worker": "./src/scan-worker.ts",
     },
   },
   output: {
     target: "web",
     externals: {
-      "#platform": "module #platform",
       "./source.js": "module ./source.js",
-      "node:worker_threads": "module node:worker_threads",
-      "node:path": "module node:path",
-      "node:module": "module node:module",
     },
     copy: [
       "src/source.js",
@@ -28,10 +22,10 @@ export default defineConfig({
       {
         from: "package.json",
         transform() {
-          const { name, version, license, repository, type, engines, imports, exports } = manifest;
+          const { name, version, license, repository, type, engines, exports } = manifest;
           const files = ["*.js", "*.d.ts", "parser.wasm"];
           return JSON.stringify(
-            { name, version, license, repository, type, engines, imports, exports, files },
+            { name, version, license, repository, type, engines, exports, files },
             (_, value: unknown) =>
               typeof value === "string" ? value.replace(/^\.\/dist\//, "./") : value,
             2,

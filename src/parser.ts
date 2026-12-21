@@ -798,7 +798,7 @@ export class YAMLDocument {
   }
 }
 
-type ReadRecord = (id: number, offset?: number) => number;
+type ReadRecord = ReturnType<typeof recordReader>;
 
 interface Location {
   ordered?: { parent: number; entry: number; implicit: boolean; alias: boolean };

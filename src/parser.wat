@@ -569,11 +569,33 @@
         (local.set $p (i32.add (local.get $p) (i32.const 1)))
         (br $more)))
     (global.set $pos (local.get $p)))
+  ;; Bit 16 caps the distance to the next candidate at 16 bytes.
+  (func $span-width (param $mask i32) (result i32)
+    (i32.ctz (i32.or (local.get $mask) (i32.const 65536))))
+  ;; In legacy YAML, stop at possible NEL, LS or PS lead bytes and let
+  ;; the scalar break decoder check the rest of the UTF-8 sequence.
+  (func $break-mask (param $lane v128) (param $legacy i32) (result v128)
+    (local $breaks v128)
+    (local.set $breaks (v128.or
+      (i8x16.eq (local.get $lane) (i8x16.splat (i32.const 10)))
+      (i8x16.eq (local.get $lane) (i8x16.splat (i32.const 13)))))
+    (if (local.get $legacy) (then
+      (local.set $breaks (v128.or (local.get $breaks)
+        (v128.or (i8x16.eq (local.get $lane) (i8x16.splat (i32.const 194)))
+                 (i8x16.eq (local.get $lane) (i8x16.splat (i32.const 226))))))))
+    (local.get $breaks))
   (func $skip-line-text
+    (local $lane v128) (local $mask i32)
     (local $p i32)
     (local.set $p (global.get $pos))
     (block $end
       (loop $scan
+        (if (i32.le_u (i32.add (local.get $p) (i32.const 16)) (global.get $size)) (then
+          (local.set $lane (v128.load align=1 (local.get $p)))
+          (local.set $mask (i8x16.bitmask (call $break-mask (local.get $lane) (i32.lt_u (global.get $version) (i32.const 12)))))
+          (local.set $p (i32.add (local.get $p)
+            (call $span-width (local.get $mask))))
+          (br_if $scan (i32.eqz (local.get $mask)))))
         (br_if $end (call $eol (call $byte (local.get $p))))
         (local.set $p (i32.add (local.get $p) (i32.const 1)))
         (br $scan)))
@@ -652,7 +674,23 @@
           (br_if $count (i32.lt_u (local.get $start) (global.get $pos)))))))
   (func $indentation (param $p i32)
     (local $tab i32) (local $byte i32)
+    (local $lane v128) (local $tabs i32) (local $other i32)
     (block $indent
+      ;; Scan backwards. The disjoint masks compare by their highest set
+      ;; bits, so only tabs after the rightmost non-whitespace byte count.
+      (block $tail (loop $scan
+        (br_if $tail (i32.lt_u (local.get $p) (i32.add (global.get $input-start) (i32.const 16))))
+        (local.set $p (i32.sub (local.get $p) (i32.const 16)))
+        (local.set $lane (v128.load align=1 (local.get $p)))
+        (local.set $tabs (i8x16.bitmask (i8x16.eq (local.get $lane) (i8x16.splat (i32.const 9)))))
+        (local.set $other (i32.xor (i32.const 65535) (i32.or (local.get $tabs)
+          (i8x16.bitmask (i8x16.eq (local.get $lane) (i8x16.splat (i32.const 32)))))))
+        (local.set $tab (i32.or (local.get $tab) (i32.gt_u (local.get $tabs) (local.get $other))))
+        (br_if $scan (i32.eqz (local.get $other)))
+        (if (i32.eqz (local.get $tab)) (then (return)))
+        (local.set $p (i32.add (local.get $p) (i32.sub (i32.const 31) (i32.clz (local.get $other)))))
+        (br_if $indent (call $eol (call $byte (local.get $p))))
+        (return)))
       (loop $more
         (br_if $indent (i32.le_u (local.get $p) (global.get $input-start)))
         (local.set $p (i32.sub (local.get $p) (i32.const 1)))
@@ -701,9 +739,20 @@
     (i32.or (call $sep (local.get $next-byte))
             (i32.and (local.get $flow) (call $delim (local.get $next-byte)))))
   (func $quoted (param $quote i32) (result i32)
+    (local $lane v128) (local $mask i32)
     (local $before i32) (local $c i32) (local $transform i32)
     (call $step)
     (loop $more
+      (if (i32.le_u (i32.add (global.get $pos) (i32.const 16)) (global.get $size)) (then
+        (local.set $lane (v128.load align=1 (global.get $pos)))
+        (local.set $mask (i8x16.bitmask (v128.or
+          (call $break-mask (local.get $lane) (i32.lt_u (global.get $version) (i32.const 12)))
+          (v128.or
+            (i8x16.eq (local.get $lane) (i8x16.splat (local.get $quote)))
+            (i8x16.eq (local.get $lane) (i8x16.splat (i32.const 92)))))))
+        (global.set $pos (i32.add (global.get $pos)
+          (call $span-width (local.get $mask))))
+        (br_if $more (i32.eqz (local.get $mask)))))
       (local.set $c (call $cur))
       (if (i32.eq (local.get $c) (i32.const -1)) (then (call $fail)))
       (if (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.eq (local.get $c) (i32.const 13)))
@@ -1283,6 +1332,7 @@
     (local $p i32) (local $end i32) (local $indent i32) (local $fold i32) (local $chomp i32)
     (local $out i32) (local $line i32) (local $content i32) (local $c i32)
     (local $width i32) (local $size i32) (local $indented i32) (local $cursor i32)
+    (local $lane v128) (local $mask i32)
     (local $last-end i32) (local $first-break i32) (local $previous-indented i32)
     (local.set $p (i32.load offset=12 (local.get $a)))
     (local.set $end (i32.load offset=8 (local.get $a)))
@@ -1297,6 +1347,12 @@
       (local.set $line (local.get $p))
       (local.set $width (i32.const 0))
       (block $eol (loop $scan
+        (if (i32.le_u (i32.add (local.get $p) (i32.const 16)) (local.get $end)) (then
+          (local.set $lane (v128.load align=1 (local.get $p)))
+          (local.set $mask (i8x16.bitmask (call $break-mask (local.get $lane) (local.get $legacy))))
+          (local.set $p (i32.add (local.get $p)
+            (call $span-width (local.get $mask))))
+          (br_if $scan (i32.eqz (local.get $mask)))))
         (br_if $eol (i32.ge_u (local.get $p) (local.get $end)))
         (local.set $c (i32.load8_u (local.get $p)))
         (if (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.eq (local.get $c) (i32.const 13)))
@@ -1421,6 +1477,8 @@
       (br_if $hex (local.get $width)))
     (local.get $point))
   (func $write-flow (param $a i32) (param $legacy i32) (param $dest i32) (result i32)
+    (local $lane v128) (local $mask i32)
+    (local $special i32) (local $used i32)
     (local $p i32) (local $end i32) (local $out i32) (local $keep i32) (local $tag i32)
     (local $c i32) (local $width i32) (local $first i32) (local $point i32) (local $low i32)
     (local.set $tag (i32.load8_u (local.get $a)))
@@ -1434,7 +1492,23 @@
     (call $ensure (i32.add (local.get $dest) (i32.add (local.get $width) (i32.shr_u (local.get $width) (i32.const 1)))))
     (local.set $out (local.get $dest))
     (local.set $keep (local.get $out))
+    (local.set $special (select (i32.const 39) (i32.const 92) (i32.eq (local.get $tag) (i32.const 2))))
     (block $done (loop $scan
+      (if (i32.le_u (i32.add (local.get $p) (i32.const 16)) (local.get $end)) (then
+        (local.set $lane (v128.load align=1 (local.get $p)))
+        (local.set $mask (i8x16.bitmask (v128.or (call $break-mask (local.get $lane) (local.get $legacy))
+          (i8x16.eq (local.get $lane) (i8x16.splat (local.get $special))))))
+        (local.set $width (call $span-width (local.get $mask)))
+        ;; Track the last non-space byte in the consumed prefix for folding.
+        (local.set $used (i32.and (i32.sub (i32.shl (i32.const 1) (local.get $width)) (i32.const 1))
+          (i8x16.bitmask (i8x16.gt_u (local.get $lane) (i8x16.splat (i32.const 32))))))
+        (if (local.get $used) (then (local.set $keep (i32.add (local.get $out) (i32.sub (i32.const 32) (i32.clz (local.get $used)))))))
+        ;; At least 16 bytes remain in the reserved output. Only advance by
+        ;; the prefix length so the next write replaces any lookahead.
+        (v128.store align=1 (local.get $out) (local.get $lane))
+        (local.set $out (i32.add (local.get $out) (local.get $width)))
+        (local.set $p (i32.add (local.get $p) (local.get $width)))
+        (br_if $scan (i32.eqz (local.get $mask)))))
       (br_if $done (i32.ge_u (local.get $p) (local.get $end)))
       (local.set $width (call $break-width (local.get $p) (local.get $legacy)))
       (if (local.get $width) (then

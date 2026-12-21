@@ -2,6 +2,34 @@ import { record, sequence } from "./parsed-value.ts";
 import { expect, test } from "@rstest/core";
 import { YAML, YAMLParseError } from "wasm-yaml";
 
+test("quoted and folded text preserve escapes and whitespace across SIMD boundaries", () => {
+  using yaml = new YAML();
+  using legacy = new YAML({ version: "1.1" });
+  for (let n = 0; n <= 33; n++) {
+    const prefix = "a".repeat(n);
+    const suffix = "松🍣".repeat(5);
+    const spaces = " ".repeat(n);
+    expect(yaml.parse(`"${prefix}\\n${suffix}\\L\\P"`)).toBe(`${prefix}\n${suffix}\u2028\u2029`);
+    expect(yaml.parse(`'${prefix}''${suffix}'`)).toBe(`${prefix}'${suffix}`);
+    expect(yaml.parse(`x: a${prefix}${spaces}\t\r\n  ${suffix}`)).toStrictEqual({
+      x: `a${prefix} ${suffix}`,
+    });
+    expect(yaml.parse(`|-\r\n  a${prefix}\r\n  ${suffix}\r\n`)).toBe(`a${prefix}\n${suffix}`);
+    expect(legacy.parse(`"a${prefix}\u0085  ${suffix}"`)).toBe(`a${prefix} ${suffix}`);
+    expect(yaml.parse(`# ${prefix}\nkey: ${suffix}`)).toStrictEqual({ key: suffix });
+  }
+});
+
+test("only tabs inside the leading indentation are rejected across SIMD boundaries", () => {
+  using yaml = new YAML();
+  for (let n = 0; n <= 33; n++) {
+    const pad = " ".repeat(n);
+    const indent = pad + "\t" + " ".repeat(33 - n);
+    expect(() => yaml.parse(`root:\n${indent}key: 1`)).toThrow(YAMLParseError);
+    expect(yaml.parse(`-${indent}key: 1`)).toStrictEqual([{ key: 1 }]);
+  }
+});
+
 test("plain scalars and separation survive every SIMD lane boundary", () => {
   using yaml = new YAML();
   for (let n = 1; n <= 33; n++) {

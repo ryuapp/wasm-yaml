@@ -7,12 +7,6 @@
     "url": "git+https://github.com/ryuapp/wasm-yaml.git"
   },
   "type": "module",
-  "imports": {
-    "#platform": {
-      "node": "./dist/node-worker.js",
-      "default": "./dist/source.js"
-    }
-  },
   "exports": {
     "types": "./dist/index.d.ts",
     "default": "./dist/index.js"
@@ -23,7 +17,7 @@
   },
   "scripts": {
     "bench": "pnpm build && vite build benchmarks && bun benchmarks/dist/parse.js",
-    "build": "wat2wasm src/parser.wat -o src/parser.wasm && wasm-opt -O4 --enable-simd --enable-bulk-memory src/parser.wasm -o src/parser.wasm && rslib build && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "build": "wat2wasm src/parser.wat -o src/parser.wasm && wasm-opt -O4 --always-inline-max-function-size=210 --enable-simd --enable-bulk-memory src/parser.wasm -o src/parser.wasm && rslib build && tsc -p tsconfig.build.json --emitDeclarationOnly",
     "test:setup": "node scripts/fetch-yaml-suite.ts",
     "test": "pnpm build && rstest run",
     "typecheck": "tsc --noEmit",

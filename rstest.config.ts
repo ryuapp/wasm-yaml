@@ -6,7 +6,6 @@ export default defineConfig({
   resolve: {
     alias: {
       "wasm-yaml$": fileURLToPath(new URL("./src/index.ts", import.meta.url)),
-      "#platform$": fileURLToPath(new URL("./src/node-worker.ts", import.meta.url)),
       "./source.js$": fileURLToPath(new URL("./tests/source.ts", import.meta.url)),
     },
   },

@@ -1,6 +1,5 @@
 import type { ParseOptions, ScalarTag, Schema, StringifyOptions, YAMLVersion } from "./types.ts";
-import { createWindowWorker, parserModule } from "#platform";
-import type { WindowWorker } from "./node-worker.ts";
+import { parserModule } from "./source.js";
 import { encodeBase64 } from "./base64.ts";
 import { scalarText } from "./scalar-text.ts";
 import { readTagDirectives, resolveLegacyTag, resolveTag, tagPrefix, tagUri } from "./tags.ts";
@@ -225,7 +224,36 @@ function decodeInput(bytes: Uint8Array) {
   }
 }
 
-export function scanInput(
+// Bound the backing strings retained by sliced scalars. A non-Latin-1
+// character only widens its own page, not the entire input.
+const pageShift = 15;
+const pageSize = 1 << pageShift;
+
+function decodePages(bytes: Uint8Array) {
+  const pages: string[] = [];
+  const bases: number[] = [];
+  let length = 0;
+  let start = 0;
+  try {
+    for (let cut = 0; cut < bytes.length; cut += pageSize) {
+      // Finish any split code point in the preceding page. Preserve the
+      // original byte grid so a lookup needs no search for its page.
+      const end = cut + windowLength(bytes, cut, Math.min(pageSize, bytes.length - cut));
+      const page = decoder.decode(bytes.subarray(start, end));
+      pages.push(page);
+      bases.push(length);
+      length += page.length;
+      start = end;
+    }
+  } catch {
+    throw new YAMLParseError("Malformed UTF-8", bytes, validUtf8PrefixLength(bytes));
+  }
+  return { pages, bases, length };
+}
+
+type TextPages = ReturnType<typeof decodePages>;
+
+export function scanInput<T extends TextPages = never>(
   parser: ParserExports,
   source: string | Uint8Array,
   version: YAMLVersion,
@@ -234,9 +262,10 @@ export function scanInput(
   capture: boolean,
   limit = 0,
   continuation = false,
+  decode: (bytes: Uint8Array) => string | T = decodeInput,
 ) {
   let size: number;
-  let sourceText: string | undefined;
+  let sourceText: string | T | undefined;
   if (source instanceof Uint8Array) {
     checkInputSize(source.length);
     if (!continuation) source = decodeWideInput(source) ?? source;
@@ -281,7 +310,7 @@ export function scanInput(
     );
   }
   size = parser.partEnd.value || size;
-  sourceText ??= decodeInput(new Uint8Array(parser.memory.buffer, 0, size));
+  sourceText ??= decode(new Uint8Array(parser.memory.buffer, 0, size));
   const offsets = size === sourceText.length ? 0 : parser.indexText(size);
   const bytes = new Uint8Array(parser.memory.buffer, 0, size);
   const invalid = parser.invalidCharacter();
@@ -292,7 +321,6 @@ export function scanInput(
 
 export class YAML implements Disposable {
   #parser: ParserExports | null = createParserInstance();
-  #worker?: WindowWorker;
   #currentInstance = () => this.#parser;
   #version: YAMLVersion;
 
@@ -320,6 +348,7 @@ export class YAML implements Disposable {
       false,
       limit,
       continuation,
+      decodePages,
     );
     const partEnd = parser.partEnd.value;
     // Callbacks must not be able to overwrite records that are still being read.
@@ -417,112 +446,76 @@ export class YAML implements Disposable {
     const instance = this.#parser;
     // User resolvers may mutate their input or reuse/dispose this YAML instance.
     if (settings.customTags.length || settings.mapKey) source = new Uint8Array(source);
-    let worker = this.#worker;
-    this.#worker = undefined;
-    let pending = false;
+
     const state = new MappingStream();
-    try {
-      let offset = 0;
+    let offset = 0;
+    for (;;) {
+      const header = state.header;
+      const prefix = header?.length ?? 0;
+      let length = Math.min(2 * mappingWindowSize, source.length - offset);
       for (;;) {
-        const header = state.header;
-        const prefix = header?.length ?? 0;
-        let length = Math.min(2 * mappingWindowSize, source.length - offset);
-        for (;;) {
-          length = windowLength(source, offset, length);
-          const more = offset + length < source.length;
-          const slice = source.subarray(offset, offset + length);
-          let input = slice;
-          if (header) {
-            input = new Uint8Array(prefix + length);
-            input.set(header);
-            input.set(slice, prefix);
-          }
-          try {
-            const fromWorker = pending;
-            pending = false;
-            const prepared = fromWorker ? worker!.finish() : undefined;
-            const scan = prepared
-              ? { ...prepared, config: settings, sourceText: decodeInput(prepared.bytes) }
-              : this.#scan(
-                  input,
-                  settings,
-                  false,
-                  more ? prefix + mappingWindowSize : 0,
-                  offset > 0,
-                  instance,
-                );
-            const { root, parser, bytes, offsets, sourceText, config, partEnd } = scan;
-            if (!more || partEnd) {
-              const read = recordReader(parser);
-              if (offset && ((read(root) & 255) !== 5 || read(root, 8) & 1)) {
-                throw new YAMLParseError(
-                  "Expected a block mapping entry",
-                  bytes,
-                  prefix,
-                  config.version,
-                );
-              }
-              if (!root) return null;
-              state.more = Boolean(partEnd);
-              state.prefetch =
-                partEnd && !fromWorker && createWindowWorker
-                  ? () => {
-                      worker ??= createWindowWorker!();
-                      const next = offset + partEnd - prefix;
-                      const size = windowLength(
-                        source,
-                        next,
-                        Math.min(2 * mappingWindowSize, source.length - next),
-                      );
-                      const limit =
-                        next + size < source.length
-                          ? (state.header?.length ?? 0) + mappingWindowSize
-                          : 0;
-                      worker.start(
-                        source.subarray(next, next + size),
-                        state.header,
-                        limit,
-                        wasmSchema(settings.schema),
-                        versionCode(settings.version),
-                      );
-                      pending = true;
-                    }
-                  : undefined;
-              const result = materialize(
-                read,
-                bytes,
-                createTextReader(bytes.buffer, offsets, sourceText),
-                root,
-                config,
-                parser.tagDirectives.value,
-                undefined,
-                state,
-              );
-              if (!partEnd) return result;
-              offset += partEnd - prefix;
-              break;
-            }
-          } catch (error) {
-            if (!(error instanceof IncompleteWindow)) {
-              if (offset && error instanceof YAMLParseError) {
-                throw new YAMLParseError(
-                  error.message,
-                  source,
-                  offset + Math.max(0, error.byteOffset - prefix),
-                  settings.version,
-                );
-              }
-              throw error;
-            }
-          }
-          // The next complete mapping entry may be larger than the initial window.
-          checkInputSize(length + prefix + 1);
-          length = Math.min(length * 2, maxInputSize - prefix, source.length - offset);
+        length = windowLength(source, offset, length);
+        const more = offset + length < source.length;
+        const slice = source.subarray(offset, offset + length);
+        let input = slice;
+        if (header) {
+          input = new Uint8Array(prefix + length);
+          input.set(header);
+          input.set(slice, prefix);
         }
+        try {
+          const scan = this.#scan(
+            input,
+            settings,
+            false,
+            more ? prefix + mappingWindowSize : 0,
+            offset > 0,
+            instance,
+          );
+          const { root, parser, bytes, offsets, sourceText, config, partEnd } = scan;
+          if (!more || partEnd) {
+            const read = recordReader(parser);
+            if (offset && ((read(root) & 255) !== 5 || read(root, 8) & 1)) {
+              throw new YAMLParseError(
+                "Expected a block mapping entry",
+                bytes,
+                prefix,
+                config.version,
+              );
+            }
+            if (!root) return null;
+            state.more = Boolean(partEnd);
+            const result = materialize(
+              read,
+              bytes,
+              createTextReader(bytes.buffer, offsets, sourceText),
+              root,
+              config,
+              parser.tagDirectives.value,
+              undefined,
+              state,
+            );
+            if (!partEnd) return result;
+            offset += partEnd - prefix;
+            break;
+          }
+        } catch (error) {
+          if (!(error instanceof IncompleteWindow)) {
+            if (offset && error instanceof YAMLParseError) {
+              throw new YAMLParseError(
+                error.message,
+                source,
+                offset + Math.max(0, error.byteOffset - prefix),
+                settings.version,
+              );
+            }
+            throw error;
+          }
+        }
+        // The next complete mapping entry may be larger than the initial window.
+        checkInputSize(length + prefix + 1);
+        length = Math.min(length * 2, maxInputSize - prefix, source.length - offset);
       }
-    } finally {
-      if (pending || !this.#parser || this.#worker) worker?.close();
-      else this.#worker = worker;
     }
   }
 
@@ -557,8 +550,6 @@ export class YAML implements Disposable {
   }
 
   [Symbol.dispose]() {
-    this.#worker?.close();
-    this.#worker = undefined;
     this.#parser = null;
   }
 }
@@ -646,7 +637,26 @@ export function createStringOffset(buffer: ArrayBuffer, offsets: number) {
   };
 }
 
-export function createTextReader(buffer: ArrayBuffer, offsets: number, sourceText: string) {
+export function createTextReader(
+  buffer: ArrayBuffer,
+  offsets: number,
+  sourceText: string | TextPages,
+) {
+  if (typeof sourceText !== "string") {
+    const { pages, bases } = sourceText;
+    const offset = offsets ? createStringOffset(buffer, offsets) : (pos: number) => pos;
+    return (start: number, end: number) => {
+      if (start === end) return "";
+      const first = start >>> pageShift;
+      const last = (end - 1) >>> pageShift;
+      const left = offset(start) - bases[first];
+      const right = offset(end) - bases[last];
+      if (first === last) return pages[first].slice(left, right);
+      let result = pages[first].slice(left);
+      for (let i = first + 1; i < last; i++) result += pages[i];
+      return result + pages[last].slice(0, right);
+    };
+  }
   if (!offsets) return (start: number, end: number) => sourceText.slice(start, end);
   const stringOffset = createStringOffset(buffer, offsets);
   return (start: number, end: number) => sourceText.slice(stringOffset(start), stringOffset(end));
@@ -664,7 +674,9 @@ export function recordReader(
   buffer = parser.memory.buffer,
 ) {
   const records = new DataView(buffer, parser.records.value);
-  return (id: number, offset = 0) => records.getUint32(id * recordSize + offset, true);
+  const read = (id: number, offset = 0) => records.getUint32(id * recordSize + offset, true);
+  read.records = records;
+  return read;
 }
 
 /** A physical child slot, independent of the resolved mapping key. */
@@ -797,7 +809,6 @@ interface SavedAnchor {
 }
 
 class MappingStream {
-  prefetch?: () => void;
   anchors = new Map<string, SavedAnchor>();
   interned = new Map<string, number>();
   header?: Uint8Array;
@@ -837,9 +848,10 @@ export function materialize(
   const intAsBigInt = integers === "bigint";
   const legacy = isLegacy(version);
   const merge = options.merge ?? legacy;
-  const kind = (id: number) => read(id) & 255;
-  const child = (id: number) => read(id, 12);
-  const next = (id: number) => read(id, 16);
+  const { records } = read;
+  const kind = (id: number) => records.getUint8(id * recordSize);
+  const child = (id: number) => records.getUint32(id * recordSize + 12, true);
+  const next = (id: number) => records.getUint32(id * recordSize + 16, true);
   const fail: (id: number, message: string) => never = (id, message) => {
     throw new YAMLParseError(message, input, read(id, kind(id) === 9 ? 8 : 4), version);
   };
@@ -863,7 +875,7 @@ export function materialize(
     );
     stream.header = encoder.encode(declarations.join("\n") + "\n---\n");
   }
-  stream?.prefetch?.();
+
   const tagToken = (id: number) => text(read(id, 4), read(id, 8));
   const contentOf = (id: number, tag: number) => {
     const onError = (message: string) => fail(id, message);
@@ -1459,8 +1471,9 @@ export function materialize(
     inheritedPrefix?: string,
     forceMap = false,
   ): unknown {
-    if (!customTags.length && read(raw) === ((singleLineString << 8) | 1))
-      return text(read(raw, 4), read(raw, 8));
+    const at = raw * recordSize;
+    if (!customTags.length && records.getUint32(at, true) === ((singleLineString << 8) | 1))
+      return text(records.getUint32(at + 4, true), records.getUint32(at + 8, true));
     return nodeValue(raw, forceString, inheritedPrefix, forceMap);
   }
 
