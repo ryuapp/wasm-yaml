@@ -14,5 +14,5 @@
     "allowImportingTsExtensions": true,
     "rewriteRelativeImportExtensions": true
   },
-  "include": ["src", "scripts", "tests", "benchmarks", "*.config.ts"]
+  "include": ["src", "scripts", "tests", "benchmarks", "examples", "*.config.ts"]
 }
