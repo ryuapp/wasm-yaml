@@ -1783,6 +1783,13 @@ function nodeRange(id: number, read: ReadRecord): SourceRange {
   return [start, end];
 }
 
+interface EventFrame {
+  kind: 4 | 5;
+  end: number;
+  prefix: string | undefined;
+  nextChild: number;
+}
+
 export function* streamEvents(
   root: number,
   read: ReadRecord,
@@ -1792,6 +1799,7 @@ export function* streamEvents(
 ): Generator<ParseEvent, void> {
   yield { type: "stream-start" };
   let documentStart = 0;
+  const stack: EventFrame[] = [];
   for (let doc = read(root, 12); doc; doc = read(doc, 16)) {
     const flags = read(doc, 4);
     const text = readText;
@@ -1810,10 +1818,10 @@ export function* streamEvents(
       range: [documentStart, documentEnd],
     };
     documentStart = documentEnd;
-    yield* node(rootNode);
-    yield { type: "document-end", explicit: Boolean(read(doc, 8)) };
-
-    function* node(id: number, prefix?: string): Generator<ParseEvent, number> {
+    let id = rootNode;
+    let prefix: string | undefined;
+    while (id !== 0) {
+      let end: number;
       const properties: Properties = {};
       let kind = read(id) & 255;
       while (kind === 8 || kind === 10) {
@@ -1832,30 +1840,44 @@ export function* streamEvents(
         const target = read(id, 4);
         const range = aliasRange(id, read);
         yield { type: "alias", name: text(read(target, 4), read(target, 8)), range };
-        return range[1];
+        end = range[1];
       } else if (kind === 4 || kind === 5) {
         const start = read(id, 4);
-        let end = Math.max(start, read(id, 8) >>> 1);
+        const flags = read(id, 8);
+        end = Math.max(start, flags >>> 1);
         yield {
           type: kind === 4 ? "sequence-start" : "mapping-start",
-          flow: Boolean(read(id, 8) & 1),
+          flow: Boolean(flags & 1),
           start,
           ...properties,
         };
-        for (let child = read(id, 12); child; child = read(child, 16)) {
-          const childEnd = yield* node(child, prefix);
-          end = Math.max(end, childEnd);
-        }
-        yield { type: kind === 4 ? "sequence-end" : "mapping-end", end };
-        return end;
+        stack.push({ kind, end, prefix, nextChild: read(id, 12) });
       } else {
-        const style = scalarStyle(kind, bytes[read(id, 4)]);
+        const start = read(id, 4);
+        const style = scalarStyle(kind, bytes[start]);
         const value = scalarText(id, kind, read, text, bytes, (message) => fail(id, message));
-        const end = read(id, 8);
-        yield { type: "scalar", value, style, range: [read(id, 4), end], ...properties };
-        return end;
+        end = read(id, 8);
+        yield { type: "scalar", value, style, range: [start, end], ...properties };
+      }
+
+      // Close exhausted collections inside out. Each sibling inherits its parent's
+      // YAML 1.0 tag prefix, even when the previous child declared a different one.
+      id = 0;
+      while (stack.length) {
+        const frame = stack[stack.length - 1];
+        frame.end = Math.max(frame.end, end);
+        if (frame.nextChild) {
+          id = frame.nextChild;
+          frame.nextChild = read(id, 16);
+          prefix = frame.prefix;
+          break;
+        }
+        stack.pop();
+        end = frame.end;
+        yield { type: frame.kind === 4 ? "sequence-end" : "mapping-end", end };
       }
     }
+    yield { type: "document-end", explicit: Boolean(read(doc, 8)) };
   }
   yield { type: "stream-end" };
 }

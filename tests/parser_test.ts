@@ -238,6 +238,36 @@ test("parser helpers share one cursor and own the scanned input", () => {
   expect(parser.next().done).toBe(true);
 });
 
+test("paused event traversal restores parent tag prefixes and closes empty siblings", () => {
+  const yaml = new YAML({ version: "1.0" });
+  const events = yaml.parseEvents("!outer/^list [!inner/^list [!^x one], !^x two, {}, []]");
+  let first = events.next();
+  while (!first.done && first.value.type !== "scalar") first = events.next();
+  expect(first.value).toMatchObject({
+    tag: "tag:inner.yaml.org,2002:x",
+    value: "one",
+  });
+  yaml.parse("unrelated: value");
+  yaml[Symbol.dispose]();
+  expect(events.toArray()).toStrictEqual([
+    { type: "sequence-end", end: 36 },
+    {
+      type: "scalar",
+      tag: "tag:outer.yaml.org,2002:x",
+      value: "two",
+      range: [42, 45],
+      style: "plain",
+    },
+    { type: "mapping-start", start: 47, flow: true },
+    { type: "mapping-end", end: 49 },
+    { type: "sequence-start", start: 51, flow: true },
+    { type: "sequence-end", end: 53 },
+    { type: "sequence-end", end: 54 },
+    { type: "document-end", explicit: false },
+    { type: "stream-end" },
+  ]);
+});
+
 test("breaking or disposing closes only that iterator", () => {
   using yaml = new YAML();
   const a = yaml.parseEvents("a");
