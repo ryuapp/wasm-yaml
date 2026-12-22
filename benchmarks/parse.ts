@@ -37,7 +37,7 @@ const parsers = [
 ];
 
 const source = await readGitHubOpenAPI();
-group(`github (${Buffer.byteLength(source)} bytes)`, () => {
+group(`github (${new TextEncoder().encode(source).byteLength} bytes)`, () => {
   for (const parser of parsers) {
     bench(parser.name, () => do_not_optimize(parser.parse(source)));
   }

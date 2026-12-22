@@ -22,6 +22,14 @@ test("byte input preserves scalar boundaries across UTF-8 decoding pages", () =>
   expect(() => yaml.parse(malformed)).toThrow(expect.objectContaining({ byteOffset: page + 1 }));
 });
 
+test("ASCII offsets stay local after a split UTF-8 character and a full page", () => {
+  const page = 1 << 15;
+  const input =
+    "#" + " ".repeat(page - 2) + "🍣\nkey: first\n#" + " ".repeat(page) + "\ntail: last\n";
+  using yaml = new YAML();
+  expect(yaml.parse(new TextEncoder().encode(input))).toStrictEqual({ key: "first", tail: "last" });
+});
+
 test("double quoted escapes combine only adjacent UTF-16 surrogate pairs", () => {
   using yaml = new YAML();
   const source = '{"\\uD83d\\uDe00":"a\\ud800\\udc00\\udbff\\udfffb"}';
@@ -75,7 +83,7 @@ test("Base64 falls back when the native method is unavailable", () => {
   rs.stubGlobal("Uint8Array", LegacyBytes);
   try {
     const bytes = new Uint8Array(8193).fill(255);
-    const expected = Buffer.from(bytes).toString("base64");
+    const expected = btoa("\xff".repeat(bytes.length));
     expect(encodeBase64(bytes)).toBe(expected);
   } finally {
     rs.unstubAllGlobals();

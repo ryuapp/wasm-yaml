@@ -137,6 +137,18 @@ test("legacy line separators are interpreted according to the selected version",
   expect(yaml.parse(input, { version: "1.1" })).toStrictEqual(value);
   expect(yaml.parse("'one\n  two\n\n  three'", { version: "1.1" })).toBe("one two\nthree");
   expect(yaml.parse('"one\u0085two"')).toBe("one\u0085two");
+  for (const br of ["\u0085", "\u2028", "\u2029"]) {
+    const source = ["---", "", "key: 1", "block: |-", "  a", "  b", "..."].join(br);
+    expect(yaml.parse(source, { version: "1.1" })).toStrictEqual({
+      key: 1,
+      block: br === "\u0085" ? "a\nb" : "a" + br + "b",
+    });
+    const quoted = '"a' + br + br + '  b"';
+    expect(yaml.parse(quoted, { version: "1.1" })).toBe(
+      br === "\u0085" ? "a\nb" : "a" + br + br + "b",
+    );
+    expect(yaml.parse(quoted)).toBe("a" + br + br + "  b");
+  }
 });
 
 test("stringification preserves values when reading back a declared version", () => {
@@ -208,7 +220,7 @@ test("binary tags round trip when Node built-ins are unavailable", async () => {
     globalThis.Buffer = undefined;
     const { YAML } = await import("wasm-yaml");
     using yaml = new YAML();
-    const result = yaml.parse("data: &data !!binary SGVsbG8=\\ncopy: *data");
+    const result = yaml.parse(new TextEncoder().encode("data: &data !!binary SGVsbG8=\\ncopy: *data"));
     const typed = result.data.constructor === Uint8Array;
     const shared = result.data === result.copy;
     const original = new TextDecoder().decode(result.data);

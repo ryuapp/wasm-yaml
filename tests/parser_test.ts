@@ -2,6 +2,23 @@ import { record, sequence } from "./parsed-value.ts";
 import { expect, test } from "@rstest/core";
 import { YAML, YAMLParseError } from "wasm-yaml";
 
+test("nested collections preserve quoted text, tags and shared references", () => {
+  using yaml = new YAML();
+  const source = `items: [{"松": '🍣', "empty": ""}, ["a\\nb", 'it''s', !!str 42]]
+saved: &ref ["true", {port: 80}]
+copy: *ref`;
+  for (const input of [source, new TextEncoder().encode(source)]) {
+    const result = record(yaml.parse(input));
+    expect(result.items).toStrictEqual([{ 松: "🍣", empty: "" }, ["a\nb", "it's", "42"]]);
+    expect(result.saved).toStrictEqual(["true", { port: 80 }]);
+    expect(result.copy).toBe(result.saved);
+    expect(
+      yaml.parse(input, { customTags: [{ tag: "!unused", resolve: () => null }] }),
+    ).toStrictEqual(result);
+  }
+  expect(() => yaml.parse(`[{"a": 1, 'a': 2}]`)).toThrow(/Duplicate YAML mapping key/);
+});
+
 test("quoted and folded text preserve escapes and whitespace across SIMD boundaries", () => {
   using yaml = new YAML();
   using legacy = new YAML({ version: "1.1" });

@@ -239,6 +239,7 @@ const pageSize = 1 << pageShift;
 function decodePages(bytes: Uint8Array) {
   const pages: string[] = [];
   const bases: number[] = [];
+  const ascii: boolean[] = [];
   let length = 0;
   let start = 0;
   try {
@@ -248,6 +249,8 @@ function decodePages(bytes: Uint8Array) {
       const end = cut + windowLength(bytes, cut, Math.min(pageSize, bytes.length - cut));
       const page = decoder.decode(bytes.subarray(start, end));
       pages.push(page);
+      // A page following a split code point may start after its byte grid.
+      ascii.push(start === cut && page.length === end - start);
       bases.push(length);
       length += page.length;
       start = end;
@@ -255,7 +258,7 @@ function decodePages(bytes: Uint8Array) {
   } catch {
     throw new YAMLParseError("Malformed UTF-8", bytes, validUtf8PrefixLength(bytes));
   }
-  return { pages, bases, length };
+  return { pages, bases, ascii, length };
 }
 
 type TextPages = ReturnType<typeof decodePages>;
@@ -643,12 +646,16 @@ export function createTextReader(
   sourceText: string | TextPages,
 ) {
   if (typeof sourceText !== "string") {
-    const { pages, bases } = sourceText;
+    const { pages, bases, ascii } = sourceText;
     const offset = offsets ? createStringOffset(buffer, offsets) : (pos: number) => pos;
     return (start: number, end: number) => {
       if (start === end) return "";
       const first = start >>> pageShift;
       const last = (end - 1) >>> pageShift;
+      if (first === last && ascii[first]) {
+        const base = first << pageShift;
+        return pages[first].slice(start - base, end - base);
+      }
       const left = offset(start) - bases[first];
       const right = offset(end) - bases[last];
       if (first === last) return pages[first].slice(left, right);
@@ -1465,6 +1472,15 @@ export function materialize(
     return mapping;
   }
 
+  function sequenceValue(id: number, anchor: number, prefix: string | undefined) {
+    const list: unknown[] = [];
+    selectedCollections?.set(id, list);
+    // Publish anchored collections before traversing their members so aliases can form cycles.
+    if (anchor) anchored.set(anchor, list);
+    for (let node = child(id); node; node = next(node)) list.push(value(node, false, prefix));
+    return list;
+  }
+
   function value(
     raw: number,
     forceString: boolean,
@@ -1472,8 +1488,18 @@ export function materialize(
     forceMap = false,
   ): unknown {
     const at = raw * recordSize;
-    if (!customTags.length && records.getUint32(at, true) === ((singleLineString << 8) | 1))
-      return text(records.getUint32(at + 4, true), records.getUint32(at + 8, true));
+    const type = records.getUint32(at, true);
+    if (!customTags.length) {
+      // Match the full record word to exclude cooked text and property wrappers.
+      if (type === ((singleLineString << 8) | 1))
+        return text(records.getUint32(at + 4, true), records.getUint32(at + 8, true));
+      if (type === 2 || type === 3)
+        return text(records.getUint32(at + 4, true) + 1, records.getUint32(at + 8, true) - 1);
+      if (!forceString && !selectedCollections) {
+        if (type === 5) return mappingValue(raw, 0, inheritedPrefix, forceMap, false);
+        if (type === 4) return sequenceValue(raw, 0, inheritedPrefix);
+      }
+    }
     return nodeValue(raw, forceString, inheritedPrefix, forceMap);
   }
 
@@ -1522,12 +1548,7 @@ export function materialize(
     if (!forceMap && selectedCollections?.has(id)) return selectedCollections.get(id);
     if (tag === 4) {
       if (ordered || pairs) return orderedEntries(id, anchor, prefix, ordered);
-      const list: unknown[] = [];
-      selectedCollections?.set(id, list);
-      // Publish anchored collections before traversing their members so aliases can form cycles.
-      if (anchor) anchored.set(anchor, list);
-      for (let node = child(id); node; node = next(node)) list.push(value(node, false, prefix));
-      return list;
+      return sequenceValue(id, anchor, prefix);
     }
     if (tag === 5) return mappingValue(id, anchor, prefix, forceMap, asSet);
     if (customTags.length) {

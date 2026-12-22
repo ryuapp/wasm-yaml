@@ -1,3 +1,7 @@
+function decodeBase64(text: string) {
+  return Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
+}
+
 // The upstream JSON fixtures express these explicit YAML types using JSON values.
 export function suiteValue(id: string, expected: unknown): unknown {
   switch (id) {
@@ -20,8 +24,8 @@ export function suiteValue(id: string, expected: unknown): unknown {
         throw new TypeError("Expected binary strings");
       return {
         ...expected,
-        canonical: Uint8Array.from(Buffer.from(expected.canonical, "base64")),
-        generic: Uint8Array.from(Buffer.from(expected.generic, "base64")),
+        canonical: decodeBase64(expected.canonical),
+        generic: decodeBase64(expected.generic),
       };
     }
     default:

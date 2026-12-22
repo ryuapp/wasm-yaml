@@ -535,7 +535,9 @@
       (then (local.set $size (call $legacy-break-size (global.get $pos) (call $raw-byte (global.get $pos))))))
     (global.set $pos (i32.add (global.get $pos) (select (local.get $size) (i32.const 1) (local.get $size))))
     (global.set $line-start (global.get $pos)))
-  (func $eq (param $c i32) (result i32) (i32.eq (call $cur) (local.get $c)))
+  ;; ASCII indicators and EOF are independent of the YAML version.
+  ;; Use $cur for LF so legacy NEL, LS and PS are recognized as breaks.
+  (func $eq (param $c i32) (result i32) (i32.eq (call $raw-byte (global.get $pos)) (local.get $c)))
   (func $space (param $c i32) (result i32)
     (i32.or (i32.eq (local.get $c) (i32.const 32)) (i32.eq (local.get $c) (i32.const 9))))
   (func $eol (param $c i32) (result i32)
@@ -615,13 +617,23 @@
             (local.set $id (call $new (i32.const 15) (local.get $start) (global.get $pos)))
             (i32.store offset=16 (call $addr (local.get $id)) (global.get $comment-head))
             (global.set $comment-head (local.get $id)))))))
+  (func $line-break (result i32)
+    (local $c i32)
+    (local.set $c (call $cur))
+    (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.eq (local.get $c) (i32.const 13))))
   (func $lines
     (loop $more
       (call $hspace)
       (call $comment)
-      (if (i32.or (call $eq (i32.const 10)) (call $eq (i32.const 13)))
+      (if (call $line-break)
         (then (call $break) (br $more)))))
   (func $line-end
+    ;; An immediate LF has no trailing spaces or comment to consume.
+    (if (i32.eq (call $raw-byte (global.get $pos)) (i32.const 10))
+      (then
+        (call $break)
+        (call $lines)
+        (return)))
     (call $hspace)
     (call $comment)
     (if (i32.eq (call $cur) (i32.const -1)) (then (return)))
@@ -763,7 +775,7 @@
             (loop $breaks
               (call $break)
               (call $hspace)
-              (br_if $breaks (i32.or (call $eq (i32.const 10)) (call $eq (i32.const 13))))
+              (br_if $breaks (call $line-break))
               (br $content)))
           (call $flow-indent (local.get $before))
           (local.set $c (call $cur))))
@@ -1137,6 +1149,19 @@
     (global.set $depth (i32.add (global.get $depth) (i32.const 1)))
     (if (i32.gt_u (global.get $depth) (i32.const 256)) (then (call $fail))))
   (func $leave (global.set $depth (i32.sub (global.get $depth) (i32.const 1))))
+  (func $block-inline (result i32)
+    (local $start i32) (local $node i32)
+    (local.set $start (global.get $pos))
+    ;; ASCII letters cannot introduce a YAML indicator. Keep the usual
+    ;; depth check, plain scalar boundaries and schema resolution.
+    (if (i32.lt_u (i32.sub (i32.or (call $raw-byte (local.get $start)) (i32.const 32))
+                           (i32.const 97)) (i32.const 26))
+      (then
+        (call $enter)
+        (local.set $node (call $new (i32.const 1) (local.get $start) (call $plain (i32.const 0))))
+        (call $leave)
+        (return (local.get $node))))
+    (call $inline (i32.const 0)))
   (func $inline (param $flow i32) (result i32)
     (local $prefix i64)
     (local $p i32) (local $c i32) (local $node i32) (local $end i32)
@@ -1273,7 +1298,7 @@
     (call $comment)
     (if (i32.eqz (call $eol (call $cur))) (then (call $fail)))
     (if (call $eq (i32.const 13)) (then (call $break)))
-    (if (call $eq (i32.const 10)) (then (call $break)))
+    (if (i32.eq (call $cur) (i32.const 10)) (then (call $break)))
     (local.set $lines-start (global.get $pos))
     (if (local.get $explicit) (then (local.set $minimum
       (i32.add (select (i32.const 0) (local.get $parent) (i32.lt_s (local.get $parent) (i32.const 0)))
@@ -1308,7 +1333,7 @@
                 (local.set $minimum (local.get $indent))))
             (call $skip-line-text)))
         (if (call $eq (i32.const 13)) (then (call $break)))
-        (if (call $eq (i32.const 10)) (then (call $break)))
+        (if (i32.eq (call $cur) (i32.const 10)) (then (call $break)))
         (br $lines)))
     (call $lines)
     ;; Kind 6, little-endian first word: kind, header token byte length,
@@ -1811,7 +1836,7 @@
         (then (local.set $node (call $block-string (local.get $indent))) (br $done)))
       (if (call $dash) (then (call $fail)))
       (global.set $flow-parent (local.get $indent))
-      (local.set $node (call $inline (i32.const 0)))
+      (local.set $node (call $block-inline))
       (if (i32.eq (call $field (local.get $node) (i32.const 0)) (i32.const 1))
         (then (call $finish-plain (local.get $node) (local.get $indent)))
         (else (call $line-end))))
@@ -1876,7 +1901,7 @@
           (local.set $saved-line (global.get $line-start))
           (local.set $saved-anchor (global.get $last-anchor))
           (global.set $flow-parent (local.get $parent))
-          (local.set $key (call $inline (i32.const 0)))
+          (local.set $key (call $block-inline))
           (call $hspace)
           (if (i32.eqz (call $colon (i32.const 0)))
             (then
@@ -1945,7 +1970,7 @@
           (if (i32.eqz (local.get $is-explicit))
             (then
               (global.set $flow-parent (local.get $indent))
-              (local.set $key (call $inline (i32.const 0)))
+              (local.set $key (call $block-inline))
               (call $hspace)))
           (br $items))))
     (call $leave)
