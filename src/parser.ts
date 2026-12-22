@@ -37,7 +37,7 @@ import {
   type SourceEdit,
 } from "./edits.ts";
 import { readTagDirectives, resolveLegacyTag, resolveTag } from "./tags.ts";
-import type { CollectionStyle, Scalar, ScalarStyle, YAMLVersion } from "./types.ts";
+import type { CollectionStyle, ScalarStyle, YAMLVersion } from "./types.ts";
 import { isLegacy, versionName } from "./versions.ts";
 
 interface Properties {
@@ -100,7 +100,7 @@ export type ParseEvent =
       /** Text after unquoting, escape decoding and line folding. */
       value: string;
       /** Presentation used in the source. */
-      style: Scalar["style"];
+      style: ScalarStyle;
       /** Source byte range including any surrounding quotes. */
       range: SourceRange;
     } & Properties)
@@ -207,7 +207,7 @@ export class YAMLDocument {
   #pending = false;
   // Record IDs and byte ranges belong to the last scan. Simple scalar edits
   // keep those IDs usable until a read needs the updated source.
-  #edits = new Map<string, { edit: SourceEdit; value: unknown; style?: Scalar["style"] }>();
+  #edits = new Map<string, { edit: SourceEdit; value: unknown; style?: ScalarStyle }>();
 
   #layoutEdit?: SourceEdit;
   #comments!: readonly SourceRange[];
@@ -1199,11 +1199,7 @@ function collectionStyleEdit(
   return { range: [start, end], text };
 }
 
-function scalarStyleEdit(
-  loc: Location,
-  style: Scalar["style"],
-  value: string,
-): SourceEdit | undefined {
+function scalarStyleEdit(loc: Location, style: ScalarStyle, value: string): SourceEdit | undefined {
   const { read, id, bytes } = loc;
   const kind = read(id) & 255;
   const start = read(id, 4);
@@ -1261,7 +1257,7 @@ function scalarStyleEdit(
   return { range: [start, end], text };
 }
 
-function scalarStyle(kind: number, first: number): Scalar["style"] {
+function scalarStyle(kind: number, first: number): ScalarStyle {
   if (kind === 6) return first === 124 ? "literal" : "folded";
   return kind === 3 ? "double" : kind === 2 ? "single" : "plain";
 }
@@ -1328,12 +1324,7 @@ function singleQuote(value: string) {
   return "'" + value.replaceAll("'", "''") + "'";
 }
 
-function quotedReplacement(
-  value: string,
-  style: Scalar["style"],
-  loc: Location,
-  lines: SourceLines,
-) {
+function quotedReplacement(value: string, style: ScalarStyle, loc: Location, lines: SourceLines) {
   if (style === "double") return quote(value);
   if (style !== "single") return;
   // Single quotes cannot escape control characters or whitespace lost to line folding.
@@ -1417,7 +1408,7 @@ function setEdit(
   loc: Location,
   path: NodePath,
   value: unknown,
-  pendingStyle?: Scalar["style"],
+  pendingStyle?: ScalarStyle,
 ): SourceEdit | undefined {
   const { id, read, bytes, version } = loc;
   const lines = new SourceLines(bytes, isLegacy(version));

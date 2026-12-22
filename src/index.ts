@@ -4,7 +4,19 @@ import type { ParseOptions } from "./types.ts";
 export { YAML };
 export { YAMLParseError, YAMLWarning } from "./runtime.ts";
 export { stringify } from "./emitter.ts";
-export type * from "./types.ts";
+export type {
+  CollectionStyle,
+  CustomTag,
+  MappingTag,
+  ParseOptions,
+  ScalarStyle,
+  ScalarTag,
+  ScalarValue,
+  Schema,
+  SequenceTag,
+  StringifyOptions,
+  YAMLVersion,
+} from "./types.ts";
 export type { DocumentNode, ParseEvent, YAMLDocument } from "./parser.ts";
 
 /**

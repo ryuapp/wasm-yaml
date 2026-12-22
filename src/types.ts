@@ -100,72 +100,7 @@ export interface StringifyOptions {
 /** JavaScript values representable as individual built-in YAML scalars. */
 export type ScalarValue = string | number | bigint | boolean | Date | Uint8Array | null;
 
-/** Source metadata shared by the structural YAML node types. */
-export interface NodeProperties {
-  /** Explicit tag identifying the node's type. */
-  tag?: string;
-  /** Anchor name without the leading `&`. */
-  anchor?: string;
-  /** Comment preceding the node. */
-  headComment?: string;
-  /** Comment on the same line as the node. */
-  lineComment?: string;
-  /** Comment following the node. */
-  footComment?: string;
-  /** Inclusive start and exclusive end UTF-8 byte offsets. */
-  range?: [number, number];
-}
-
 /** Scalar presentation. Literal uses `|` and folded uses `>`. */
 export type ScalarStyle = "plain" | "single" | "double" | "literal" | "folded";
 /** Collection presentation using delimiters (`flow`) or indentation (`block`). */
 export type CollectionStyle = "flow" | "block";
-
-/** A scalar value and its YAML presentation. */
-export interface Scalar extends NodeProperties {
-  /** Identifies a scalar node. */
-  type: "scalar";
-  /** Resolved JavaScript value. */
-  value: ScalarValue;
-  /** Quoting or block style used to represent the scalar. */
-  style: ScalarStyle;
-}
-
-/** A reference to an anchored YAML node. */
-export interface Alias extends NodeProperties {
-  /** Identifies an alias node. */
-  type: "alias";
-  /** Target anchor name without the leading `*`. */
-  name: string;
-}
-
-/** A YAML mapping whose keys and values are nodes. */
-export interface YAMLMap extends NodeProperties {
-  /** Identifies a mapping node. */
-  type: "map";
-  /** Key-value pairs in document order. */
-  items: Pair[];
-  /** Whether the mapping uses braces. */
-  flow: boolean;
-}
-
-/** An ordered YAML sequence. */
-export interface YAMLSeq extends NodeProperties {
-  /** Identifies a sequence node. */
-  type: "seq";
-  /** Sequence elements in document order. */
-  items: YAMLNode[];
-  /** Whether the sequence uses square brackets. */
-  flow: boolean;
-}
-
-/** One entry in a YAML mapping. */
-export interface Pair {
-  /** Key node, which may itself be a collection. */
-  key: YAMLNode;
-  /** Node associated with the key. */
-  value: YAMLNode;
-}
-
-/** A structural YAML node. Use `type` to distinguish the four variants. */
-export type YAMLNode = Scalar | Alias | YAMLMap | YAMLSeq;
