@@ -34,6 +34,13 @@ wasm-yaml is the fastest YAML parser for JavaScript in our [GitHub OpenAPI bench
 
 ![Mean time to parse GitHub’s OpenAPI specification with wasm-yaml, Bun.YAML, js-yaml, and yaml. Lower is better.](https://raw.githubusercontent.com/ryuapp/yaml-benchmarks/refs/heads/main/benchmark.svg)
 
+## Migration Guide
+
+AI agents can refer to the following guides when migrating from another YAML library.
+
+- [Migrating from js-yaml](https://github.com/ryuapp/wasm-yaml/blob/main/docs/migration-js-yaml.md)
+- [Migrating from yaml](https://github.com/ryuapp/wasm-yaml/blob/main/docs/migration-yaml.md)
+
 ## License
 
 MIT-0

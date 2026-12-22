@@ -2,6 +2,15 @@ import { record, sequence } from "./parsed-value.ts";
 import { expect, test } from "@rstest/core";
 import { YAML, YAMLParseError } from "wasm-yaml";
 
+test("flow closers in block values require a deeper indent even after a trailing comma", () => {
+  using yaml = new YAML();
+  for (const comma of ["", ","]) {
+    const source = "schema:\n  enum: [\n    red, # first\n    blue" + comma + "\n";
+    expect(() => yaml.parse(source + "  ]")).toThrow(YAMLParseError);
+    expect(yaml.parse(source + "   ]")).toStrictEqual({ schema: { enum: ["red", "blue"] } });
+  }
+});
+
 test("nested collections preserve quoted text, tags and shared references", () => {
   using yaml = new YAML();
   const source = `items: [{"松": '🍣', "empty": ""}, ["a\\nb", 'it''s', !!str 42]]
