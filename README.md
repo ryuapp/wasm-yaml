@@ -1,6 +1,7 @@
 # wasm-yaml
 
-YAML parser and serializer in JavaScript, powered by Wasm.
+YAML parser and serializer in JavaScript, powered by Wasm.  
+It uses standard JavaScript and Web APIs, has zero dependencies, and doesn't rely on Node.js or any other specific runtime.
 
 ## Installation
 
