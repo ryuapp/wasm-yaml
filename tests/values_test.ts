@@ -23,7 +23,7 @@ test("resolved flow scalar values survive a parser reuse and preserve escaped wh
   const events = yaml.parseEvents(source);
   expect(yaml.parse(source)).toStrictEqual(expected);
   yaml.parse("x: " + "z".repeat(160_000));
-  expect(doc.getValue([])).toStrictEqual(expected);
+  expect(doc.get([])?.value).toStrictEqual(expected);
   expect(
     events
       .filter((e) => e.type === "scalar")
@@ -55,7 +55,7 @@ test("resolved block values survive parser reuse and use the configured version 
       .map((e) => e.value)
       .toArray(),
   ).toStrictEqual(values);
-  expect(docs.map((doc) => doc.getValue([]))).toStrictEqual(values);
+  expect(docs.map((doc) => doc.get([])?.value)).toStrictEqual(values);
 });
 
 test("document insertion preserves shared object identity in mapping keys", () => {
@@ -121,8 +121,8 @@ test("Unicode spans survive index block boundaries and reuse of the parser", () 
     const document = yaml.parseDocument(source);
     const events = yaml.parseEvents(source);
     expect(yaml.parse("別: " + "値".repeat(256))).toEqual({ 別: "値".repeat(256) });
-    expect(document.getValue([key, 2])).toBe("雪");
-    expect(document.getValue([key, 0])).toBe("𐀀");
+    expect(document.get([key, 2])?.value).toBe("雪");
+    expect(document.get([key, 0])?.value).toBe("𐀀");
     expect(
       events
         .filter((event) => event.type === "scalar")

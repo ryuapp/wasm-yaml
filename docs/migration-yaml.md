@@ -20,31 +20,32 @@ Use the standalone `stringify()` even when reusing a parser. To emit a YAML 1.1 
 
 ## Edit a document
 
-In yaml v2, `doc.getIn(["server", "port"])` normally unwraps a scalar. In wasm-yaml, use `getValue(path)` for the JavaScript value and `get(path)` for a live node.
+In yaml v2, `doc.getIn(["server", "port"])` normally unwraps a scalar. In wasm-yaml, `doc.get(path)` returns a live node. Read its `value` to get the JavaScript value or assign to it to edit the document.
 
 ```js
 import { parseDocument } from "wasm-yaml";
 
 const doc = parseDocument("server:\n  port: 80 # local\n");
-const path = ["server", "port"];
-if (doc.getValue(path) === 80) {
-  doc.set(path, 8080);
-  doc.get(path).lineComment = " production";
+const port = doc.get(["server", "port"]);
+if (port?.value === 80) {
+  port.value = 8080;
+  port.lineComment = " production";
 }
 console.log(doc.toString());
 // server:
 //   port: 8080 # production
 ```
 
-| Task                           | yaml v2                       | wasm-yaml                |
-| ------------------------------ | ----------------------------- | ------------------------ |
-| Get the root node              | `doc.contents`                | `doc.get([])`            |
-| Read the edited document as JS | `doc.toJS()`                  | `doc.getValue([])`       |
-| Get a nested node              | `doc.getIn(["a", "b"], true)` | `doc.get(["a", "b"])`    |
-| Set a nested value             | `doc.setIn(["a", "b"], 1)`    | `doc.set(["a", "b"], 1)` |
-| Remove an entry                | `doc.deleteIn(["a", "b"])`    | `doc.delete(["a", "b"])` |
+| Task                           | yaml v2                       | wasm-yaml                    |
+| ------------------------------ | ----------------------------- | ---------------------------- |
+| Get the root node              | `doc.contents`                | `doc.get([])`                |
+| Read the edited document as JS | `doc.toJS()`                  | `doc.get([])?.value`         |
+| Resolve a nested scalar        | `doc.getIn(["a", "b"])`       | `doc.get(["a", "b"])?.value` |
+| Get a nested node              | `doc.getIn(["a", "b"], true)` | `doc.get(["a", "b"])`        |
+| Set a nested value             | `doc.setIn(["a", "b"], 1)`    | `doc.set(["a", "b"], 1)`     |
+| Remove an entry                | `doc.deleteIn(["a", "b"])`    | `doc.delete(["a", "b"])`     |
 
-For empty input (`parseDocument("")`), `doc.toJS()` returns `null` in yaml 2.9.1, while `doc.getValue([])` returns `undefined` in wasm-yaml. Use `doc.getValue([]) ?? null` to preserve the previous result.
+For empty input (`parseDocument("")`), `doc.toJS()` returns `null` in yaml 2.9.1. In wasm-yaml there is no root node. Use `doc.get([])?.value ?? null` to preserve the previous result.
 
 Use numbers for sequence indices, as in `doc.get(["services", 0, "port"])`. A missing node returns `undefined`. Check `doc.has(path)` to distinguish a missing entry from a YAML null.
 
@@ -52,9 +53,11 @@ Use numbers for sequence indices, as in `doc.get(["services", 0, "port"])`. A mi
 
 - Use `headComment` for preceding comment lines, `lineComment` for a trailing inline comment and `footComment` for following lines. Omit the `#` and include any space you want after it.
 - Replace `node.flow = true` with `node.style = "flow"`. Use `"block"` to switch back. Scalar styles are `"plain"`, `"single"`, `"double"`, `"literal"` and `"folded"`.
-- Call `doc.toString()` to apply pending edits and return the YAML. Calling `stringify(doc.getValue([]))` rebuilds the document and loses comments.
+- Call `doc.toString()` to apply pending edits and return the YAML. Calling `stringify(doc.get([])?.value)` rebuilds the document and loses comments.
 
 ### Insert entries and follow aliases
+
+`get()` follows the source structure. For `copy: *base`, read `doc.get("copy")?.value` and access its properties in JavaScript. The alias has no child nodes of its own. Likewise, when merges are enabled, read the containing mapping’s `value` to access inherited keys.
 
 A mapping's `content` contains alternating key and value nodes. `splice()` counts mapping entries, so one key-value pair occupies one position. For a sequence, each position holds one item.
 

@@ -27,12 +27,25 @@ test("standalone documents and event iterators remain usable after the call", ()
   expect(doc.get("enabled")!.value).toBe(true);
   doc.set("enabled", false);
   expect(doc.toString()).toBe("enabled: false # keep\n");
-  expect(docs.map((part) => part.getValue([]))).toStrictEqual([true, false]);
+  expect(docs.map((part) => part.get([])?.value)).toStrictEqual([true, false]);
   docs[1].set([], 42);
-  expect(docs[1].getValue([])).toBe(42);
+  expect(docs[1].get([])?.value).toBe(42);
   using yaml = new YAML(options);
   expect(yaml).not.toHaveProperty("stringify");
   expect(events.toArray()).toStrictEqual(yaml.parseEvents("on").toArray());
+});
+
+test("node lookup preserves aliases while JS conversion resolves them", () => {
+  const doc = parseDocument("base: &config { port: 80 }\ncopy: *config\n");
+  expect(doc.get("copy")?.kind).toBe("alias");
+  expect(doc.get(["copy", "port"])).toBeUndefined();
+  expect(record(doc.get("copy")?.value).port).toBe(80);
+  doc.get(["base", "port"])!.value = 90;
+  const result = record(doc.get([])?.value);
+  expect(result.copy).toBe(result.base);
+  expect(result.copy).toStrictEqual({ port: 90 });
+  expect(doc).not.toHaveProperty("toJS");
+  expect(doc).not.toHaveProperty("getValue");
 });
 
 test("default object mapping, optional nested Map and exact bigint values", () => {

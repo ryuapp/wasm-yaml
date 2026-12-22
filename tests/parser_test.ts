@@ -79,18 +79,18 @@ test("document APIs separate stream selection from path edits", () => {
   const single = yaml.parseDocument("flag: yes", { version: "1.1" });
   const docs = yaml.parseAllDocuments(new TextEncoder().encode(source));
   yaml[Symbol.dispose]();
-  expect(single.getValue(["flag"])).toBe(true);
+  expect(single.get(["flag"])?.value).toBe(true);
   expect(docs.length).toBe(2);
   expect(docs.map((doc) => doc.toString()).join("")).toBe(source);
-  expect(docs[0].getValue(["name"])).toBe("---");
-  expect(docs[1].getValue(["flag"])).toBe("yes");
+  expect(docs[0].get(["name"])?.value).toBe("---");
+  expect(docs[1].get(["flag"])?.value).toBe("yes");
   const [start, end] = docs[1].get("flag")!.range;
   expect(docs[1].toString().slice(start, end)).toBe("yes");
   const updated = docs[1].set(["flag"], false);
   expect(docs[0].toString() + updated.toString()).toBe(source.replace("flag: yes", "flag: false"));
-  expect(docs[1].getValue(["flag"])).toBe(false);
+  expect(docs[1].get(["flag"])?.value).toBe(false);
   expect(updated.delete(["flag"])).toBe(true);
-  expect(updated.getValue(["flag"])).toBe(undefined);
+  expect(updated.get(["flag"])?.value).toBe(undefined);
   expect(() => yaml.parseAllDocuments("a")).toThrow(TypeError);
 });
 
@@ -99,18 +99,18 @@ test("sequence lookups can change direction across arrays, documents and edited 
   const [p, second] = yaml.parseAllDocuments(
     "左: &seq [零, 一, 二]\n右: [三, 四]\n同: *seq\n---\n左: [五]\n",
   );
-  expect(p.getValue(["左", 2])).toBe("二");
-  expect(p.getValue(["右", 1])).toBe("四");
-  expect(p.getValue(["同", 0])).toBe("零");
-  expect(p.getValue(["左", 999999])).toBe(undefined);
-  expect(second.getValue(["左", 0])).toBe("五");
-  expect(second.getValue(["左", 1])).toBe(undefined);
+  expect(p.get(["左", 2])?.value).toBe("二");
+  expect(p.get(["右", 1])?.value).toBe("四");
+  expect(sequence(p.get("同")?.value)[0]).toBe("零");
+  expect(p.get(["左", 999999])?.value).toBe(undefined);
+  expect(second.get(["左", 0])?.value).toBe("五");
+  expect(second.get(["左", 1])?.value).toBe(undefined);
   expect(p.get(["左", 0])?.range).toStrictEqual([9, 10, 10]);
   expect(p.delete(["左", 0])).toBe(true);
   const edited = p.set(["左", 2], "新");
-  expect(edited.getValue(["左"])).toStrictEqual(["一", "二", "新"]);
-  expect(edited.getValue(["同", 2])).toBe("新");
-  expect(p.getValue(["左", 0])).toBe("一");
+  expect(edited.get(["左"])?.value).toStrictEqual(["一", "二", "新"]);
+  expect(sequence(edited.get("同")?.value)[2]).toBe("新");
+  expect(p.get(["左", 0])?.value).toBe("一");
 });
 
 test("get reads typed values from the selected document without consuming events", () => {
@@ -119,17 +119,18 @@ test("get reads typed values from the selected document without consuming events
     'server: &s {ports: [0x50, "80", null]}\ncopy: *s\n---\nserver: false',
   );
   const [parser, second] = docs;
-  expect(parser.getValue(["server", "ports", 0])).toBe(80);
-  expect(parser.getValue(["copy", "ports", 1])).toBe("80");
-  expect(parser.getValue(["server", "ports", 2])).toBe(null);
+  expect(parser.get(["server", "ports", 0])?.value).toBe(80);
+  expect(sequence(record(parser.get("copy")?.value).ports)[1]).toBe("80");
+  expect(parser.get(["server", "ports", 2])?.value).toBe(null);
   for (const path of [["server", "ports", 3], ["server", "ports", "length"], ["toString"]]) {
-    expect(parser.getValue(path)).toBe(undefined);
+    expect(parser.get(path)?.value).toBe(undefined);
   }
-  expect(second.getValue([])).toStrictEqual({ server: false });
+  expect(second.get([])?.value).toStrictEqual({ server: false });
   expect(docs[2]).toBe(undefined);
   expect(parser.events().next().value?.type).toBe("stream-start");
-  expect(parser.set(["server", "ports", 0], 90).getValue(["copy", "ports", 0])).toBe(90);
-  expect(parser.getValue(["server", "ports", 0])).toBe(90);
+  parser.set(["server", "ports", 0], 90);
+  expect(sequence(record(parser.get("copy")?.value).ports)[0]).toBe(90);
+  expect(parser.get(["server", "ports", 0])?.value).toBe(90);
 });
 
 test("get uses the configured version and honors declared tag handles", () => {
@@ -137,8 +138,8 @@ test("get uses the configured version and honors declared tag handles", () => {
   const parser = yaml.parseDocument(
     "%YAML 1.1\n%TAG !t! tag:yaml.org,2002:\n---\na: yes\nb: !t!str 80\n",
   );
-  expect(parser.getValue(["a"])).toBe("yes");
-  expect(parser.getValue(["b"])).toBe("80");
+  expect(parser.get(["a"])?.value).toBe("yes");
+  expect(parser.get(["b"])?.value).toBe("80");
 });
 
 test("get skips unrelated values, including inside merge sources and tagged collections", () => {
@@ -148,20 +149,21 @@ test("get skips unrelated values, including inside merge sources and tagged coll
       "override: {<<: *base, port: 90}\nlist: [!!int x, 12]\n" +
       "ordered: !!omap [{a: !!int x}, {b: 2}]\npairs: !!pairs [{a: !!int x}, {b: 3}]",
   );
-  expect(parser.getValue(["server", "port"])).toBe(80);
-  expect(parser.getValue(["override", "port"])).toBe(90);
-  expect(parser.getValue(["list", 1])).toBe(12);
-  expect(parser.getValue(["ordered", "b"])).toBe(2);
-  expect(parser.getValue(["pairs", 1, "b"])).toBe(3);
-  expect(parser.getValue(["missing"])).toBe(undefined);
-  expect(() => parser.getValue(["base"])).toThrow(YAMLParseError);
-  expect(() => parser.getValue([])).toThrow(YAMLParseError);
+  expect(parser.get(["server", "port"])).toBeUndefined();
+  expect(() => parser.get("server")?.value).toThrow(YAMLParseError);
+  expect(parser.get(["override", "port"])?.value).toBe(90);
+  expect(parser.get(["list", 1])?.value).toBe(12);
+  expect(parser.get(["ordered", "b"])?.value).toBe(2);
+  expect(parser.get(["pairs", 1, "b"])?.value).toBe(3);
+  expect(parser.get(["missing"])?.value).toBe(undefined);
+  expect(() => parser.get(["base"])?.value).toThrow(YAMLParseError);
+  expect(() => parser.get([])?.value).toThrow(YAMLParseError);
 });
 
 test("get resolves external anchors, including cycles and enclosing scalar tags", () => {
   using yaml = new YAML();
   const parser = yaml.parseDocument("number: !!str &n 80\nroot: &root {items: [*root, *n]}");
-  const items = sequence(parser.getValue(["root", "items"]));
+  const items = sequence(parser.get(["root", "items"])?.value);
   expect(record(items[0]).items).toBe(items);
   expect(items[1]).toBe("80");
 });
@@ -339,7 +341,7 @@ test("document prefixes preserve BOMs in source ranges and exclude them from val
     expect(yaml.parseAll(source)).toStrictEqual(["雪", "猫"]);
     const docs = yaml.parseAllDocuments(new TextEncoder().encode(source));
     expect(docs.map((doc) => doc.toString())).toStrictEqual([first, second]);
-    expect(docs.map((doc) => doc.getValue([]))).toStrictEqual(["雪", "猫"]);
+    expect(docs.map((doc) => doc.get([])?.value)).toStrictEqual(["雪", "猫"]);
   }
   const trailing = "--- a\n...\n\ufeff# trailing prefix\n";
   expect(yaml.parseDocument(trailing).toString()).toBe(trailing);

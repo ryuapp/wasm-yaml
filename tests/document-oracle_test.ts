@@ -16,7 +16,7 @@ test("deletion preserves the preceding scalar across collection and line boundar
             .replace("GAP", gap)
             .replaceAll("\n", newline);
           const doc = yaml.parseDocument(input);
-          const before = doc.getValue([path[0] === 1 ? 0 : "a"]);
+          const before = doc.get([path[0] === 1 ? 0 : "a"])?.value;
           expect(doc.delete(path)).toBe(true);
           const output = doc.toString();
           expect(yaml.parse(output)).toStrictEqual(
@@ -48,7 +48,7 @@ test("block style conversions account for blank lines outside the original token
   }
   const tail = yaml.parseDocument('x: "a\\n\\n"\n  ');
   tail.get("x")!.style = "literal";
-  expect(tail.getValue(["x"])).toBe("a\n\n");
+  expect(tail.get(["x"])?.value).toBe("a\n\n");
 });
 
 test("ordered maps use keys for reading, editing, insertion and deletion", () => {
@@ -85,7 +85,7 @@ test("ordered maps use keys for reading, editing, insertion and deletion", () =>
   expect(bare.get("name")!.style).toBeUndefined();
   expect(bare.get(["name"])?.range).toStrictEqual([12, 12, 12]);
   bare.set("name", "demo").set(NaN, "new");
-  expect(bare.getValue([])).toStrictEqual(
+  expect(bare.get([])?.value).toStrictEqual(
     new Map<string | number, string>([
       ["name", "demo"],
       [NaN, "new"],
@@ -94,7 +94,7 @@ test("ordered maps use keys for reading, editing, insertion and deletion", () =>
   for (const anchor of ["{name: old}", "name"]) {
     const alias = yaml.parseDocument("base: &base " + anchor + "\nlist: !!omap [*base]\n");
     alias.set(["list", "name"], "new");
-    expect(alias.getValue(["list", "name"])).toBe("new");
+    expect(alias.get(["list", "name"])?.value).toBe("new");
     expect(alias.toString()).toContain("base: &base " + anchor);
   }
 });
@@ -108,12 +108,12 @@ test("legacy merge directives never shadow an editable literal key", () => {
       doc.get("<<")!.lineComment = " key";
       doc.set("<<", "new");
       expect(doc.toString()).toBe(base + literal + ": new # key\n");
-      expect(doc.getValue([])).toStrictEqual({ a: 1, "<<": "new" });
+      expect(doc.get([])?.value).toStrictEqual({ a: 1, "<<": "new" });
       expect(doc.delete("<<")).toBe(true);
       expect(doc.toString()).toBe(base);
       expect(doc.get("<<")).toBeUndefined();
       doc.set("<<", "added");
-      expect(doc.getValue([])).toStrictEqual({ a: 1, "<<": "added" });
+      expect(doc.get([])?.value).toStrictEqual({ a: 1, "<<": "added" });
     }
   }
 });

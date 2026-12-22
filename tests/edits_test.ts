@@ -17,8 +17,8 @@ test("numeric mapping keys and their quoted spellings select distinct entries", 
   expect(doc.delete(16)).toBe(true);
   expect(doc.toString()).toBe('"16": c\n');
   doc.set(16, "added");
-  expect(doc.getValue([16])).toBe("added");
-  expect(doc.getValue(["16"])).toBe("c");
+  expect(doc.get([16])?.value).toBe("added");
+  expect(doc.get(["16"])?.value).toBe("c");
 });
 
 test("document paths resolve scalar tags, NaN and projected keys consistently", () => {
@@ -55,7 +55,7 @@ test("replacing tagged values retains comments and anchors in source order", () 
     const doc = yaml.parseDocument(source + alias);
     doc.set("x", 2);
     expect(doc.toString()).toBe(expected + alias);
-    if (alias) expect(doc.getValue(["y"])).toBe(2);
+    if (alias) expect(doc.get(["y"])?.value).toBe(2);
   }
   const doc = yaml.parseDocument("x: !!int &a # first\n  # second\n  1\n");
   doc.get("x")!.value = 2;
@@ -210,7 +210,7 @@ test("nodes set and delete children relative to their own path", () => {
   const doc = yaml.parseDocument("server:\n  host: local # keep\nports: [80]\n");
   const server = doc.get("server")!;
   server.set("port", 90).set("port", 8080);
-  expect(doc.getValue(["server", "port"])).toBe(8080);
+  expect(doc.get(["server", "port"])?.value).toBe(8080);
   const port = doc.get("server")?.get("port");
   expect(port?.value).toBe(8080);
   port!.value = 443;
@@ -230,5 +230,5 @@ test("nodes set and delete children relative to their own path", () => {
   expect(() => server.set("port", 80)).toThrow(/no longer exists/);
   doc.set("server", {});
   doc.get("server")!.set("port", 90);
-  expect(doc.getValue(["server", "port"])).toBe(90);
+  expect(doc.get(["server", "port"])?.value).toBe(90);
 });

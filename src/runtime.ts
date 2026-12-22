@@ -862,10 +862,9 @@ export function materialize(
   root: number,
   options: ReturnType<typeof parseOptions>,
   directives: number,
-  lookup?: { path: NodePath; reader: PathReader },
+  selection?: { raw: number; taggedParents?: readonly number[]; parent: number; slot: boolean },
   stream?: MappingStream,
 ) {
-  const path = lookup?.path;
   const {
     version,
     maxAliasCount: aliasLimit,
@@ -1320,7 +1319,7 @@ export function materialize(
 
   let aliasDepth = 0;
   // A selected child may refer back to an ancestor which contains that same child.
-  const selectedCollections = path?.length ? new Map() : undefined;
+  const selectedCollections = selection ? new Map() : undefined;
   function orderedEntries(
     id: number,
     anchor: number,
@@ -1558,7 +1557,7 @@ export function materialize(
         return forceString ? entry.asKey() : entry.value;
       }
       const target = aliasTarget(id);
-      if (path?.length && !anchored.has(target)) {
+      if (selection && !anchored.has(target)) {
         checkGraphDepth(id, ++aliasDepth, "YAML alias depth limit exceeded");
         const ref = definition(target);
         value(ref.id, false, ref.prefix);
@@ -1648,150 +1647,80 @@ export function materialize(
     if (anchor) anchored.set(anchor, resolved);
     return resolved;
   }
-  function dereference(ref: Ref) {
-    let node = properties(ref.id, ref.prefix);
-    if (node.tag === 9) {
-      const def = definition(aliasTarget(node.id));
-      node = properties(def.id, def.prefix);
-    }
-    checkKind(node);
-    return node;
-  }
 
-  function field(
-    node: ReturnType<typeof dereference>,
-    name: string | number,
-    depth = 0,
-  ): Ref | undefined {
-    checkGraphDepth(node.id, depth, "YAML merge depth limit exceeded");
-    if (node.tag !== 5 || node.explicit === tagUri.set)
-      fail(node.id, "Merge sources must be YAML mappings");
-    const sources: Ref[] = [];
-    const match = findMappingKey(child(node.id), read, name, (key) => {
-      if (depth) chargeMerge(key);
-      if (merge && isMergeKey(key, read, contentOf)) {
-        sources.push({ id: next(key), prefix: node.prefix });
-        return undefined;
-      }
-      const resolved = value(key, false, node.prefix);
-      if (resolved !== null && typeof resolved === "object")
-        measureKeyProjection(resolved, key, !Array.isArray(resolved));
-      return resolved;
-    });
-    if (match) return { id: next(match), prefix: node.prefix };
-    for (const source of sources) {
-      chargeMerge(source.id);
-      const base = dereference(source);
-      if (base.tag === 4) {
-        if (base.explicit === tagUri.omap || base.explicit === tagUri.pairs)
-          fail(base.id, "Merge sources must be YAML mappings");
-        for (let item = child(base.id); item; item = next(item)) {
-          chargeMerge(item);
-          const hit = field(dereference({ id: item, prefix: base.prefix }), name, depth + 1);
-          if (hit) return hit;
+  // Node lookup already selected a source record. Only tagged ancestors
+  // can affect how it is decoded, including inherited YAML 1.0 prefixes.
+  if (selection) {
+    let prefix: string | undefined;
+    let pairs = false;
+    if (selection.taggedParents) {
+      for (const raw of selection.taggedParents) {
+        const node = properties(raw, prefix);
+        checkKind(node);
+        prefix = node.prefix;
+        if (!selection.slot && node.id === selection.parent) {
+          if (node.explicit === tagUri.set) return undefined;
+          pairs = node.explicit === tagUri.pairs;
         }
-      } else {
-        const hit = field(base, name, depth + 1);
-        if (hit) return hit;
       }
     }
-  }
-
-  let ref: Ref = { id: root };
-  if (!lookup) {
-    const result = value(root, false);
-    if (stream) {
-      stream.mergeWork = mergeWork;
-      stream.keyProjectionWork = keyProjectionWork;
-      // Node IDs follow declaration order, including nested, shadowed anchors.
-      if (stream.more)
-        for (const id of [...anchored.keys()].sort((a, b) => a - b)) {
-          const resolved = anchored.get(id);
-          stream.anchors.set(text(read(id, 4), read(id, 8)), {
-            value: resolved,
-            get count() {
-              return aliasCounts[id] ?? 1;
-            },
-            set count(n) {
-              aliasCounts[id] = n;
-            },
-            weight: () => aliasWeight(id),
-            signature: () => signature(id),
-            asKey: () => {
-              const bare = bareNode(id),
-                tag = kind(bare);
-              if (tag === 4 || tag === 5) fail(id, "Expected a scalar mapping key");
-              return contentOf(bare, tag);
-            },
-            ordered: () => {
-              const bare = bareNode(id),
-                tag = kind(bare);
-              if (tag === 5) {
-                const k = child(bare);
-                if (!k || next(next(k)))
-                  return fail(bare, "Expected one key per YAML ordered entry");
-                const pair =
-                  resolved instanceof Map
-                    ? resolved.entries().next().value
-                    : Object.entries(Object(resolved))[0];
-                if (!pair) return fail(bare, "Expected one key per YAML ordered entry");
-                return {
-                  identity: signature(k),
-                  key: resolved instanceof Map ? pair[0] : value(k, stringKeys),
-                  pairValue: pair[1],
-                  mapping: true,
-                };
-              }
-              if (![1, 2, 3, 6].includes(tag))
-                return fail(bare, "Expected a scalar or a mapping with one key");
-              return {
-                identity: signature(id),
-                key: stringKeys ? contentOf(bare, tag) : resolved,
-                mapping: false,
-              };
-            },
-          });
-        }
-    }
+    const result = value(selection.raw, false, prefix);
+    if (pairs && kind(bareNode(selection.raw)) !== 5) return { [stringKey(result ?? "")]: null };
     return result;
   }
-  const selectedPath = lookup.path;
-  for (let i = 0; i < selectedPath.length; i++) {
-    const key = selectedPath[i];
-    const node = dereference(ref);
-    if (key instanceof ChildSlot) {
-      ref = { id: lookup.reader.childIds(node.id, key.index)[key.index], prefix: node.prefix };
-      continue;
-    }
-    if (node.explicit === tagUri.set) return undefined;
-    if (node.explicit === tagUri.omap) {
-      const hit = findOrderedEntry(
-        node.id,
-        key,
-        read,
-        (id) => dereference({ id, prefix: node.prefix }),
-        (id, prefix) => value(id, false, prefix),
-        fail,
-      );
-      if (!hit) return undefined;
-      if (!hit.value) return i + 1 === selectedPath.length ? null : undefined;
-      ref = { id: hit.value, prefix: hit.entry.prefix };
-      continue;
-    }
-    if (node.tag === 5) {
-      const hit = field(node, key);
-      if (!hit) return undefined;
-      ref = hit;
-    } else if (node.tag === 4 && typeof key === "number" && Number.isSafeInteger(key) && key >= 0) {
-      const item = lookup.reader.childIds(node.id, key)[key];
-      if (!item) return undefined;
-      ref = { id: item, prefix: node.prefix };
-      if (node.explicit === tagUri.pairs && dereference(ref).tag !== 5) {
-        const name = stringKey(value(item, false, node.prefix) ?? "");
-        if (i + 1 === selectedPath.length) return { [name]: null };
-        return i + 2 === selectedPath.length && selectedPath[i + 1] === name ? null : undefined;
+
+  const result = value(root, false);
+  if (stream) {
+    stream.mergeWork = mergeWork;
+    stream.keyProjectionWork = keyProjectionWork;
+    // Node IDs follow declaration order, including nested, shadowed anchors.
+    if (stream.more)
+      for (const id of [...anchored.keys()].sort((a, b) => a - b)) {
+        const resolved = anchored.get(id);
+        stream.anchors.set(text(read(id, 4), read(id, 8)), {
+          value: resolved,
+          get count() {
+            return aliasCounts[id] ?? 1;
+          },
+          set count(n) {
+            aliasCounts[id] = n;
+          },
+          weight: () => aliasWeight(id),
+          signature: () => signature(id),
+          asKey: () => {
+            const bare = bareNode(id),
+              tag = kind(bare);
+            if (tag === 4 || tag === 5) fail(id, "Expected a scalar mapping key");
+            return contentOf(bare, tag);
+          },
+          ordered: () => {
+            const bare = bareNode(id),
+              tag = kind(bare);
+            if (tag === 5) {
+              const k = child(bare);
+              if (!k || next(next(k))) return fail(bare, "Expected one key per YAML ordered entry");
+              const pair =
+                resolved instanceof Map
+                  ? resolved.entries().next().value
+                  : Object.entries(Object(resolved))[0];
+              if (!pair) return fail(bare, "Expected one key per YAML ordered entry");
+              return {
+                identity: signature(k),
+                key: resolved instanceof Map ? pair[0] : value(k, stringKeys),
+                pairValue: pair[1],
+                mapping: true,
+              };
+            }
+            if (![1, 2, 3, 6].includes(tag))
+              return fail(bare, "Expected a scalar or a mapping with one key");
+            return {
+              identity: signature(id),
+              key: stringKeys ? contentOf(bare, tag) : resolved,
+              mapping: false,
+            };
+          },
+        });
       }
-    } else return undefined;
   }
-  return value(ref.id, false, ref.prefix);
+  return result;
 }

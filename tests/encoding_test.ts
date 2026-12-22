@@ -34,7 +34,7 @@ test("double quoted escapes combine only adjacent UTF-16 surrogate pairs", () =>
   using yaml = new YAML();
   const source = '{"\\uD83d\\uDe00":"a\\ud800\\udc00\\udbff\\udfffb"}';
   expect(yaml.parse(source)).toStrictEqual(JSON.parse(source));
-  expect(yaml.parseDocument(source).getValue(["😀"])).toBe("a\u{10000}\u{10ffff}b");
+  expect(yaml.parseDocument(source).get(["😀"])?.value).toBe("a\u{10000}\u{10ffff}b");
   for (const escape of [
     "\\ud800",
     "\\udc00\\ud800",

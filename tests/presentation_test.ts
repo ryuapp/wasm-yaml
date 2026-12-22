@@ -116,7 +116,7 @@ test("single quotes retain line breaks when folding is lossless", () => {
       const doc = yaml.parseDocument(source);
       doc.set(path, value);
       expect(doc.get(path)!.style).toBe(/[ \0]/.test(value) ? "double" : "single");
-      expect(yaml.parseDocument(doc.toString()).getValue(path)).toBe(value);
+      expect(yaml.parseDocument(doc.toString()).get(path)?.value).toBe(value);
     }
   }
 });
@@ -286,7 +286,7 @@ test("scalar writes share a scan and pending values are visible across handles",
   expect(scans).toBe(4);
   doc.get(["server", "enabled"])!.lineComment = " invalid\0";
   expect(() => doc.toString()).toThrow();
-  expect(doc.getValue(["server", "enabled"])).toBe(true);
+  expect(doc.get(["server", "enabled"])?.value).toBe(true);
 });
 
 test("inline scalar styles share the pending value and source ranges", () => {

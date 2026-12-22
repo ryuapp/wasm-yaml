@@ -1,4 +1,4 @@
-import { sequence } from "./parsed-value.ts";
+import { record, sequence } from "./parsed-value.ts";
 import { expect, test } from "@rstest/core";
 import { YAML } from "wasm-yaml";
 
@@ -26,7 +26,7 @@ test("parse and document lookup reject tags on the wrong node kind", () => {
   ] as const) {
     const source = `%TAG !t! tag:yaml.org,2002:\n---\nvalue: ${node}`;
     expect(() => yaml.parse(source)).toThrow(error);
-    expect(() => yaml.parseDocument(source).getValue(["value", key])).toThrow(error);
+    expect(() => yaml.parseDocument(source).get(["value", key])?.value).toThrow(error);
   }
 });
 
@@ -109,36 +109,40 @@ test("document lookup handles sets, ordered maps, pairs and projected keys", () 
     [["o", "b"], 2],
     [["o", "x"], undefined],
     [["p", 0], { "": null }],
-    [["p", 0, ""], null],
+    [["p", 0, ""], undefined],
     [["p", 1, "other"], undefined],
     [["p", 1, "value", "x"], undefined],
-    [["k", "1,2"], "a"],
-    [["k", '{"x":1}'], "b"],
+    [["k"], { "1,2": "a", '{"x":1}': "b", "": "c" }],
     [["k", ""], "c"],
   ] as const)
-    expect(doc.getValue(path)).toStrictEqual(value);
-  for (const [source, path, error] of [
-    ["!!seq scalar", [0], /Expected a sequence/],
-    ["!!map scalar", ["x"], /Expected a mapping/],
-    ["!!omap [{a: 1,b: 2}]", ["a"], /one key/],
+    expect(doc.get(path)?.value).toStrictEqual(value);
+  for (const [source, error] of [
+    ["!!seq scalar", /Expected a sequence/],
+    ["!!map scalar", /Expected a mapping/],
+    ["!!omap [{a: 1,b: 2}]", /one key/],
   ] as const)
-    expect(() => yaml.parseDocument(source).getValue(path)).toThrow(error);
+    expect(() => yaml.parseDocument(source).get([])?.value).toThrow(error);
+  expect(() => yaml.parseDocument("!!omap [{a: 1, b: 2}]").get("a")).toThrow(/one key/);
+  const dates = yaml.parseDocument("!!timestamp 2020-01-01: start");
+  expect(dates.get(JSON.stringify(new Date("2020-01-01")))?.value).toBe("start");
+  expect(yaml.parseDocument("!!pairs [{a: 1}]").get(0)?.value).toStrictEqual({ a: 1 });
+  expect(yaml.parseDocument("!s^eq [!^tr 42]", { version: "1.0" }).get(0)?.value).toBe("42");
 });
 test("document lookup follows YAML 1.1 merge precedence and YAML 1.0 anchors", () => {
   using yaml = new YAML({ version: "1.1" });
   const doc = yaml.parseDocument(
     "a: &a {a: 1, shared: first}\nb: &b {b: 2, shared: second}\nc: {<<: [*a, *b]}\nd: {<<: *a}",
   );
-  expect(doc.getValue(["c", "b"])).toBe(2);
-  expect(doc.getValue(["c", "shared"])).toBe("first");
-  expect(doc.getValue(["d", "a"])).toBe(1);
-  expect(doc.getValue(["c", "missing"])).toBe(undefined);
+  expect(record(doc.get("c")?.value).b).toBe(2);
+  expect(record(doc.get("c")?.value).shared).toBe("first");
+  expect(record(doc.get("d")?.value).a).toBe(1);
+  expect(record(doc.get("c")?.value).missing).toBe(undefined);
   for (const base of ["!!pairs [x]", "!!omap [x]", "!!set {x: null}", "1"]) {
     const source = "a: {<<: " + base + "}";
-    expect(() => yaml.parseDocument(source).getValue(["a", "x"])).toThrow(/Merge sources/);
+    expect(() => yaml.parseDocument(source).get("a")?.value).toThrow(/Merge sources/);
     expect(() => yaml.parse(source)).toThrow(/Merge sources/);
   }
   expect(
-    yaml.parseDocument("a: &x [42]\nb: [*x]", { version: "1.0" }).getValue(["b"]),
+    yaml.parseDocument("a: &x [42]\nb: [*x]", { version: "1.0" }).get(["b"])?.value,
   ).toStrictEqual([[42]]);
 });

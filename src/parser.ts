@@ -379,7 +379,9 @@ export class YAMLDocument {
       let depth = 0;
       let size = 0;
       let ordered: Location["ordered"];
+      let taggedParents: number[] | undefined;
       for (const segment of path) {
+        if (raw !== id) (taggedParents ??= []).push(raw);
         const kind = read(id) & 255;
         let child = read(id, 12);
         size = 0;
@@ -402,7 +404,7 @@ export class YAMLDocument {
           // An aliased entry owns only the alias token here. Replacing it must
           // leave the anchor definition and other consumers untouched.
           const alias = (read(hit.item) & 255) === 9;
-          ordered = { parent: id, entry: hit.item, implicit: !hit.value, alias };
+          ordered = { parent: id, entry: hit.item, value: hit.value, implicit: !hit.value, alias };
           parent = hit.value && !alias ? hit.entry.id : id;
           entry = alias ? hit.item : hit.key;
           raw = alias ? hit.item : hit.value || hit.item;
@@ -435,6 +437,7 @@ export class YAMLDocument {
       return {
         id,
         ordered,
+        taggedParents,
         raw,
         depth,
         size,
@@ -451,18 +454,8 @@ export class YAMLDocument {
     };
   }
 
-  /**
-   * Resolve the value at a path, or return `undefined` if the path is missing.
-   * Pass `[]` to resolve the entire document into a JavaScript value.
-   */
-  getValue(path: readonly (string | number)[]): unknown {
-    this.#ensureScanned();
-    return this.#readValue(path);
-  }
-
-  #readValue(path: NodePath) {
-    const loc = this.#lookup([]);
-    if (!loc.docRoot) return undefined;
+  #readValue(loc: Location, path: NodePath) {
+    if (loc.ordered?.implicit) return null;
     return materialize(
       loc.read,
       loc.bytes,
@@ -470,7 +463,14 @@ export class YAMLDocument {
       loc.docRoot,
       parseOptions(undefined, loc.version),
       loc.directives,
-      { path, reader: loc.reader },
+      path.length
+        ? {
+            raw: loc.ordered?.value ?? loc.raw,
+            taggedParents: loc.taggedParents,
+            parent: loc.parent,
+            slot: path[path.length - 1] instanceof ChildSlot,
+          }
+        : undefined,
     );
   }
 
@@ -502,7 +502,7 @@ export class YAMLDocument {
     return first.id !== 0 && first.depth === path.length;
   }
 
-  /** Return a live node handle, or `undefined` if the key, index or path is missing. */
+  /** Return a live source node, or `undefined` for a missing path. Read `get([])?.value` for the entire document. */
   get(key: DocumentPath): DocumentNode | undefined {
     return this.#get([...asPath(key)]);
   }
@@ -729,8 +729,7 @@ export class YAMLDocument {
         const pending = doc.#edits.get(`${current().id}:value`);
         if (pending) return pending.value;
         doc.#ensureScanned();
-        current();
-        return doc.#readValue(path);
+        return doc.#readValue(current(), path);
       },
       set value(value: unknown) {
         let loc = current();
@@ -818,7 +817,7 @@ export class YAMLDocument {
         }
         if (batchable(loc)) {
           const pending = doc.#edits.get(`${loc.id}:value`);
-          const value = pending ? pending.value : doc.#readValue(path);
+          const value = pending ? pending.value : doc.#readValue(loc, path);
           if (typeof value === "string") {
             let text: string | undefined;
             if (style === "double") text = quote(value);
@@ -841,7 +840,7 @@ export class YAMLDocument {
         }
         doc.#flush();
         loc = current();
-        const value = doc.#readValue(path);
+        const value = doc.#readValue(loc, path);
         if (typeof value !== "string" || (loc.read(loc.id) & 255) === 9)
           throw new TypeError("Scalar styles require a string");
         const edit = scalarStyleEdit(loc, style, value);
@@ -853,7 +852,7 @@ export class YAMLDocument {
             true,
           );
           candidate.#ensureScanned();
-          if (candidate.#readValue(path) !== value)
+          if (candidate.#readValue(candidate.#lookup(path), path) !== value)
             throw new RangeError("This style cannot represent this string at the selected path");
           doc.#useSnapshot(candidate);
         }
@@ -898,7 +897,8 @@ export class YAMLDocument {
 type ReadRecord = ReturnType<typeof recordReader>;
 
 interface Location {
-  ordered?: { parent: number; entry: number; implicit: boolean; alias: boolean };
+  taggedParents?: number[];
+  ordered?: { parent: number; entry: number; value: number; implicit: boolean; alias: boolean };
   reader: PathReader & { mappingKey: (id: number) => unknown; offset: (pos: number) => number };
   directives: number;
   docRoot: number;

@@ -30,10 +30,10 @@ test("lookup through inherited mappings enforces graph depth limits", () => {
     lines.push(`base${depth}: &level${depth} {<<: *level${depth - 1}}`);
   }
   const doc = yaml.parseDocument(lines.join("\n"));
-  expect(doc.getValue(["base2", "color"])).toBe("blue");
-  expect(() => doc.getValue(["base257", "color"])).toThrow(/YAML alias depth limit/);
+  expect(doc.get("base2")?.value).toStrictEqual({ color: "blue" });
+  expect(() => doc.get("base257")?.value).toThrow(/YAML alias depth limit/);
   const circular = yaml.parseDocument("base: &base {<<: *base}");
-  expect(() => circular.getValue(["base", "color"])).toThrow(/Alias limit exceeded/);
+  expect(circular.get("base")?.value).toStrictEqual({});
 });
 
 test("the valid UTF-8 prefix includes the entire byte array for well-formed input", () => {
@@ -82,14 +82,14 @@ test("key conversion handles null, NaN, anchored string keys and custom objects"
 });
 test("document selection retains anchor tags and reuses the legacy definition index", () => {
   using yaml = new YAML();
-  expect(yaml.parseDocument("a: !!str # type\n  &x 123\nb: [*x]").getValue(["b"])).toStrictEqual([
+  expect(yaml.parseDocument("a: !!str # type\n  &x 123\nb: [*x]").get(["b"])?.value).toStrictEqual([
     "123",
   ]);
   expect(
-    yaml.parseDocument("a: &x 1\nb: &y 2\nc: [*x, *y]", { version: "1.0" }).getValue(["c"]),
+    yaml.parseDocument("a: &x 1\nb: &y 2\nc: [*x, *y]", { version: "1.0" }).get(["c"])?.value,
   ).toStrictEqual([1, 2]);
   expect(
-    yaml.parseDocument("a: {<<: {x: 1}}", { version: "1.1" }).getValue(["a", "absent"]),
+    yaml.parseDocument("a: {<<: {x: 1}}", { version: "1.1" }).get(["a", "absent"])?.value,
   ).toBeUndefined();
 });
 
@@ -113,6 +113,6 @@ test("serialization and block edits measure the emitted key including escapes", 
     const value = { [key]: 1 };
     expect(yaml.parse(stringify(value))).toStrictEqual(value);
     const edited = yaml.parseDocument("outer:\n  a: 0\n").set(["outer", key], 1);
-    expect(edited.getValue(["outer", key])).toBe(1);
+    expect(edited.get(["outer", key])?.value).toBe(1);
   }
 });
