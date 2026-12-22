@@ -22,10 +22,11 @@ export default defineConfig({
       {
         from: "package.json",
         transform() {
-          const { name, version, license, repository, type, engines, exports } = manifest;
+          const { name, version, description, license, repository, type, engines, exports } =
+            manifest;
           const files = ["*.js", "*.d.ts", "parser.wasm"];
           return JSON.stringify(
-            { name, version, license, repository, type, engines, exports, files },
+            { name, version, description, license, repository, type, engines, exports, files },
             (_, value: unknown) =>
               typeof value === "string" ? value.replace(/^\.\/dist\//, "./") : value,
             2,

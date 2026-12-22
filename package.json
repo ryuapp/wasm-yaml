@@ -1,6 +1,7 @@
 {
   "name": "wasm-yaml",
   "version": "0.0.1",
+  "description": "YAML parser and serializer in JavaScript, powered by Wasm.",
   "license": "MIT-0",
   "repository": {
     "type": "git",
