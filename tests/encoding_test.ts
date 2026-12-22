@@ -1,6 +1,6 @@
 import { expect, test, rs } from "@rstest/core";
 import { encodeBase64 } from "../src/base64.ts";
-import { YAML, YAMLParseError, YAMLWarning } from "wasm-yaml";
+import { stringify, YAML, YAMLParseError, YAMLWarning } from "wasm-yaml";
 
 test("byte input preserves scalar boundaries across UTF-8 decoding pages", () => {
   using yaml = new YAML();
@@ -58,7 +58,7 @@ test("binary scalars handle complete groups, both padding lengths and empty inpu
     [[255, 254, 253], "//79"],
   ] as const) {
     const value = new Uint8Array(bytes);
-    expect(yaml.stringify(value)).toContain(JSON.stringify(expected));
+    expect(stringify(value)).toContain(JSON.stringify(expected));
     expect(yaml.parse(`!!binary "${expected}"`)).toStrictEqual(value);
   }
 });

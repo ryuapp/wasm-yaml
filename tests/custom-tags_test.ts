@@ -46,7 +46,7 @@ test("nested custom tags round-trip with shared references", () => {
   const point = new Point(1, 2);
   const path = new Path([point, point]);
   const input = [path, point, path, url, url];
-  const text = yaml.stringify(input, { customTags });
+  const text = stringify(input, { customTags });
   expect(text).toContain("!<tag:example.org,2026:path>");
   for (const mappings of ["map", "object"] as const) {
     const result = sequence(yaml.parse(text, { customTags, mappings }));

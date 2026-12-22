@@ -181,7 +181,7 @@ test("stringify preserves complex mappings, scalar types and shared references",
   expect(map(actual.get("first")).get("loop")).toBe(actual.get("first"));
   expect(actual.get("big")).toBe(9007199254740993n);
   expect(actual.get("unicode")).toBe("🗼\ntext");
-  expect(yaml.parse(yaml.stringify({ zero: -0, nan: NaN }))).toStrictEqual({ zero: -0, nan: NaN });
+  expect(yaml.parse(stringify({ zero: -0, nan: NaN }))).toStrictEqual({ zero: -0, nan: NaN });
 });
 
 test("parse policies can process custom scalar tags, merges and key equality", () => {

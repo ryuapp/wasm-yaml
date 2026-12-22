@@ -14,7 +14,9 @@ config.port = 8080;
 console.log(stringify(config)); // port: 8080
 ```
 
-Use `parseAll(source)` for an array of JavaScript values or `parseAllDocuments(source)` for editable documents. Each standalone call creates a Wasm instance. For repeated calls, [reuse a YAML instance](../examples/reuse-instance.ts).
+Use `parseAll(source)` for an array of JavaScript values or `parseAllDocuments(source)` for editable documents. Each standalone parse call creates a Wasm instance. For repeated calls, [reuse a YAML instance](../examples/reuse-instance.ts).
+
+Use the standalone `stringify()` even when reusing a parser. To emit a YAML 1.1 directive, pass the version explicitly with `stringify(value, { version: "1.1" })`.
 
 ## Edit a document
 

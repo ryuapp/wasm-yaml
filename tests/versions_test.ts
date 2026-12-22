@@ -155,7 +155,7 @@ test("stringification preserves values when reading back a declared version", ()
   using yaml = new YAML();
   using legacy = new YAML({ version: "1.1" });
   const value = ["yes", new Date(0), 1e21];
-  expect(legacy.parse(legacy.stringify(value))).toStrictEqual(value);
+  expect(legacy.parse(stringify(value, { version: "1.1" }))).toStrictEqual(value);
   const source = stringify(["yes", 1e21], { version: "1.2" });
   expect(source).toMatch(/^%YAML 1\.2\n---\n/);
   expect(yaml.parse(source)).toStrictEqual(["yes", 1e21]);
@@ -218,17 +218,17 @@ test("binary tags round trip when Node built-ins are unavailable", async () => {
     `
     globalThis.process = undefined;
     globalThis.Buffer = undefined;
-    const { YAML } = await import("wasm-yaml");
+    const { YAML, stringify } = await import("wasm-yaml");
     using yaml = new YAML();
     const result = yaml.parse(new TextEncoder().encode("data: &data !!binary SGVsbG8=\\ncopy: *data"));
     const typed = result.data.constructor === Uint8Array;
     const shared = result.data === result.copy;
     const original = new TextDecoder().decode(result.data);
     result.data[0] = 0x4a;
-    const updated = new TextDecoder().decode(yaml.parse(yaml.stringify(result)).data);
+    const updated = new TextDecoder().decode(yaml.parse(stringify(result)).data);
     const bytes = Uint8Array.from({ length: 20_005 }, (_, index) => index & 255);
     const view = bytes.subarray(2, -1);
-    const decoded = yaml.parse(yaml.stringify(view));
+    const decoded = yaml.parse(stringify(view));
     const matches = decoded instanceof Uint8Array && decoded.length === view.length &&
       decoded.every((byte, index) => byte === view[index]);
     console.log(JSON.stringify({ typed, shared, original, updated, matches, empty: yaml.parse("!!binary ''").length }));

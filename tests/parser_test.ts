@@ -1,6 +1,6 @@
 import { record, sequence } from "./parsed-value.ts";
 import { expect, test } from "@rstest/core";
-import { YAML, YAMLParseError } from "wasm-yaml";
+import { stringify, YAML, YAMLParseError } from "wasm-yaml";
 
 test("flow closers in block values require a deeper indent even after a trailing comma", () => {
   using yaml = new YAML();
@@ -354,8 +354,8 @@ test("document prefixes preserve BOMs in source ranges and exclude them from val
 test("document marker strings and embedded BOMs round-trip as scalar values", () => {
   using yaml = new YAML();
   for (const value of ["...", "... text", "...\ttext", "...abc", "x\ufeffy"]) {
-    expect(yaml.parse(yaml.stringify(value))).toBe(value);
-    expect(yaml.parse(yaml.stringify({ [value]: value }))).toStrictEqual({ [value]: value });
+    expect(yaml.parse(stringify(value))).toBe(value);
+    expect(yaml.parse(stringify({ [value]: value }))).toStrictEqual({ [value]: value });
   }
 });
 

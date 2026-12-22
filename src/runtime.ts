@@ -1,4 +1,4 @@
-import type { ParseOptions, Schema, StringifyOptions, YAMLVersion } from "./types.ts";
+import type { ParseOptions, Schema, YAMLVersion } from "./types.ts";
 import { parserModule } from "./source.js";
 import { encodeBase64 } from "./base64.ts";
 import { scalarText } from "./scalar-text.ts";
@@ -18,7 +18,6 @@ import {
   versionCode,
   versionName,
 } from "./versions.ts";
-import { stringify } from "./emitter.ts";
 import { streamEvents, YAMLDocument } from "./parser.ts";
 
 const encoder = new TextEncoder();
@@ -587,17 +586,6 @@ export class YAML implements Disposable {
       );
     }
     return documents;
-  }
-
-  /**
-   * Serialize a value as YAML with a trailing newline. A non-default instance
-   * version also emits a version directive unless overridden for this call.
-   */
-  stringify(value: unknown, options?: StringifyOptions): string {
-    return stringify(
-      value,
-      this.#version === defaultVersion ? options : { version: this.#version, ...options },
-    );
   }
 
   /** Release the Wasm instance. Subsequent parsing calls throw a TypeError. */

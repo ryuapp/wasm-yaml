@@ -1,6 +1,6 @@
 import { map, record, sequence } from "./parsed-value.ts";
 import { expect, test } from "@rstest/core";
-import { YAML, YAMLParseError } from "wasm-yaml";
+import { stringify, YAML, YAMLParseError } from "wasm-yaml";
 
 test("nested collections respect the parser depth limit across the public APIs", () => {
   using yaml = new YAML();
@@ -9,7 +9,7 @@ test("nested collections respect the parser depth limit across the public APIs",
     for (let i = 0; i < depth; i++) value = { child: value };
     return value;
   };
-  for (const serialize of [JSON.stringify, (value: unknown) => yaml.stringify(value)]) {
+  for (const serialize of [JSON.stringify, stringify]) {
     const ordinary = nested(16);
     const source = serialize(ordinary);
     expect(yaml.parse(source)).toStrictEqual(ordinary);

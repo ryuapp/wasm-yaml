@@ -1,6 +1,6 @@
 import { sequence } from "./parsed-value.ts";
 import { expect, test } from "@rstest/core";
-import { YAML } from "wasm-yaml";
+import { stringify, YAML } from "wasm-yaml";
 import { validUtf8PrefixLength } from "../src/runtime.ts";
 
 test("string keys preserve spelling and JSON mapping keys must satisfy their schema", () => {
@@ -111,7 +111,7 @@ test("serialization and block edits measure the emitted key including escapes", 
   using yaml = new YAML();
   for (const key of ["\x01".repeat(180), "a".repeat(1025), "🐈".repeat(1024)]) {
     const value = { [key]: 1 };
-    expect(yaml.parse(yaml.stringify(value))).toStrictEqual(value);
+    expect(yaml.parse(stringify(value))).toStrictEqual(value);
     const edited = yaml.parseDocument("outer:\n  a: 0\n").set(["outer", key], 1);
     expect(edited.getValue(["outer", key])).toBe(1);
   }

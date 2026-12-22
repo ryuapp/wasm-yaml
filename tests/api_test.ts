@@ -31,6 +31,7 @@ test("standalone documents and event iterators remain usable after the call", ()
   docs[1].set([], 42);
   expect(docs[1].getValue([])).toBe(42);
   using yaml = new YAML(options);
+  expect(yaml).not.toHaveProperty("stringify");
   expect(events.toArray()).toStrictEqual(yaml.parseEvents("on").toArray());
 });
 
