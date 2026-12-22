@@ -143,6 +143,19 @@ function timestampText(date: Date) {
   return local.toISOString().slice(0, -1) + (year < 0 ? "+23:59" : "-23:59");
 }
 
+/**
+ * Serialize a JavaScript value as a YAML document ending in a newline.
+ * Repeated object references are represented with anchors and aliases.
+ *
+ * @param value - A scalar, plain object, array, Map or Set. Dates and Uint8Arrays
+ * are emitted as timestamps and binary scalars respectively.
+ * @param options - Indentation, schema and optional YAML version directive.
+ * @returns YAML text.
+ * @example
+ * ```ts
+ * stringify({ port: 8080 }); // "port: 8080\n"
+ * ```
+ */
 export function stringify(value: unknown, options?: StringifyOptions): string {
   return emitValue(value, options, false);
 }

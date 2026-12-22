@@ -1,5 +1,14 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["unicorn", "typescript", "oxc", "jsdoc"],
+  "rules": {
+    "jsdoc/check-tag-names": ["error", { "definedTags": ["experimental", "defaultValue"] }],
+    "jsdoc/no-blank-blocks": "error",
+    "jsdoc/no-bad-blocks": "error",
+    "jsdoc/require-param-description": "error",
+    "jsdoc/require-returns-description": "error",
+    "jsdoc/require-throws-description": "error",
+  },
   "options": {
     "denyWarnings": true,
     "typeAware": true,

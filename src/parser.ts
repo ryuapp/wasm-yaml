@@ -41,74 +41,163 @@ import type { CollectionStyle, Scalar, ScalarStyle, YAMLVersion } from "./types.
 import { isLegacy, versionName } from "./versions.ts";
 
 interface Properties {
+  /** Anchor name without the leading `&`. */
   anchor?: string;
+  /** Explicit tag after expansion of tag handles. */
   tag?: string;
 }
 
-/** Half-open byte range in the original UTF-8 input. */
+/** Half-open byte range in the UTF-8 encoding of the source. */
 type SourceRange = readonly [start: number, end: number];
 
+/**
+ * One event from `parseEvents()` or `doc.events()`. Narrow by `type` to read
+ * the event-specific fields. Offsets count UTF-8 bytes and ends are exclusive.
+ * A mapping emits each key followed by its value.
+ */
 export type ParseEvent =
-  | { type: "stream-start" | "stream-end" }
   | {
+      /** Boundary of the complete YAML stream. */
+      type: "stream-start" | "stream-end";
+    }
+  | {
+      /** Start of a document, before its root node. */
       type: "document-start";
+      /** Whether the document starts with an explicit `---` marker. */
       explicit: boolean;
+      /** Declared YAML version, or the selected version when no directive is present. */
       version: YAMLVersion;
+      /** Whether a version directive is present. */
       explicitVersion: boolean;
+      /** Tag handles declared in the document and their URI prefixes. */
       tagDirectives: ReadonlyMap<string, string>;
+      /** Byte range of the document within the stream. */
       range: SourceRange;
     }
-  | { type: "document-end"; explicit: boolean }
-  | ({ type: "sequence-start" | "mapping-start"; flow: boolean; start: number } & Properties)
-  | { type: "sequence-end" | "mapping-end"; end: number }
-  | ({ type: "scalar"; value: string; style: Scalar["style"]; range: SourceRange } & Properties)
-  | { type: "alias"; name: string; range: SourceRange };
+  | {
+      /** End of the current document. */
+      type: "document-end";
+      /** Whether the document ends with an explicit `...` marker. */
+      explicit: boolean;
+    }
+  | ({
+      /** Start of a collection, before its children. */
+      type: "sequence-start" | "mapping-start";
+      /** Whether the collection uses flow delimiters. */
+      flow: boolean;
+      /** First byte of the collection. */
+      start: number;
+    } & Properties)
+  | {
+      /** End of a collection, after its children. */
+      type: "sequence-end" | "mapping-end";
+      /** Exclusive end offset of the collection. */
+      end: number;
+    }
+  | ({
+      /** A scalar before conversion to a JavaScript value. */
+      type: "scalar";
+      /** Text after unquoting, escape decoding and line folding. */
+      value: string;
+      /** Presentation used in the source. */
+      style: Scalar["style"];
+      /** Source byte range including any surrounding quotes. */
+      range: SourceRange;
+    } & Properties)
+  | {
+      /** An alias reference, without expanding the target. */
+      type: "alias";
+      /** Target anchor name without the leading `*`. */
+      name: string;
+      /** Source byte range of the alias. */
+      range: SourceRange;
+    };
 
 type InstanceProvider = () => ReturnType<typeof createParserInstance> | null;
 
+/** A key, a sequence index or a path from the root. An empty path selects the root. */
 type DocumentPath = string | number | readonly (string | number)[];
 
 function asPath(key: DocumentPath) {
   return typeof key === "object" ? key : [key];
 }
 
+/** A live handle to a node in an editable document. Writes update the owning document. */
 export interface DocumentNode {
-  /** Anchor name without &. Renaming also updates references. */
+  /** Anchor name without `&`. Renaming also updates references. */
   get anchor(): string | undefined;
+  /** Set or rename the anchor. Clear an unreferenced anchor with `null` or `undefined`. */
   set anchor(name: string | null | undefined);
-  /** Target name without *. Assign to create or retarget an alias. */
+  /** Target name without `*`, or `undefined` for a non-alias node. */
   get alias(): string | undefined;
+  /** Replace the node with an alias or retarget an existing alias. */
   set alias(name: string);
-  /** Explicit tag as written, including the leading !. */
+  /** Explicit tag as written, including the leading `!`. */
   get tag(): string | undefined;
+  /** Assign a tag token such as `!!str`, or remove it with `null` or `undefined`. */
   set tag(token: string | null | undefined);
   /** Direct children in source order. Mappings alternate keys and values. */
   readonly content: readonly DocumentNode[];
-  /** Mapping indices count entries. Pass and receive alternating keys and values.
-   * Removed nodes retain the pre-edit snapshot. */
+  /**
+   * Replace, insert or remove collection entries in source order.
+   * @param start - Entry index. Negative indices count from the end.
+   * @param deleteCount - Number of entries to remove. Omit to remove the rest.
+   * @param items - Sequence items or alternating mapping keys and values.
+   * @returns Removed nodes from the pre-edit snapshot. Mappings return alternating keys and values.
+   */
   splice(start: number, deleteCount?: number, ...items: unknown[]): DocumentNode[];
+  /** Structural kind before alias resolution. */
   readonly kind: "mapping" | "sequence" | "scalar" | "alias";
-  /** One-based source location. Columns count Unicode code points. */
+  /** One-based source line. */
   readonly line: number;
+  /** One-based source column counted in Unicode code points. */
   readonly column: number;
   /** Half-open UTF-16 offsets in the current document. nodeEnd includes trailing comments. */
   readonly range: readonly [start: number, valueEnd: number, nodeEnd: number];
+  /** Look up a child by mapping key or sequence index. Missing children return `undefined`. */
   get(key: string | number): DocumentNode | undefined;
+  /** Set a child value and return this node for chaining. */
   set(key: string | number, value: unknown): this;
+  /** Test whether a child exists, including one whose value is `null`. */
   has(key: string | number): boolean;
+  /** Remove a child and return whether it existed. */
   delete(key: string | number): boolean;
+  /** Read the resolved JavaScript value or assign a replacement value. */
   value: unknown;
+  /** Inline comment text after `#`, including any leading space. */
   get lineComment(): string | undefined;
+  /** Set a single-line comment or remove it with `null` or `undefined`. */
   set lineComment(value: string | null | undefined);
+  /** Comment lines immediately preceding the entry, without their `#` markers. */
   get headComment(): string | undefined;
+  /** Set preceding comment lines or remove them with `null` or `undefined`. */
   set headComment(value: string | null | undefined);
+  /** Comment lines following the entry, without their `#` markers. */
   get footComment(): string | undefined;
+  /** Set following comment lines or remove them with `null` or `undefined`. */
   set footComment(value: string | null | undefined);
+  /** Current scalar or collection presentation, or `undefined` for aliases. */
   get style(): ScalarStyle | CollectionStyle | undefined;
+  /** Change the presentation using a style appropriate for this node's kind. */
   set style(value: ScalarStyle | CollectionStyle);
 }
 
-/** A source-preserving view of one YAML document. */
+/**
+ * A source-preserving view returned by `parseDocument()` or `parseAllDocuments()`.
+ * Use a string key, a zero-based sequence index or an array of path segments.
+ * An empty array selects the root.
+ *
+ * @example
+ * ```ts
+ * const doc = parseDocument("server:\n  port: 80\n");
+ * const port = doc.get(["server", "port"]);
+ * if (port?.value === 80) {
+ *   port.value = 90;
+ *   port.lineComment = " updated";
+ * }
+ * doc.toString(); // "server:\n  port: 90 # updated\n"
+ * ```
+ */
 export class YAMLDocument {
   #events!: () => Generator<ParseEvent, void>;
   #lookup!: (path: NodePath) => Location;
@@ -122,16 +211,19 @@ export class YAMLDocument {
 
   #layoutEdit?: SourceEdit;
   #comments!: readonly SourceRange[];
+  /** Comment ranges in document order, expressed as half-open UTF-8 byte offsets. */
   get comments(): readonly SourceRange[] {
     this.#ensureScanned();
     return this.#comments;
   }
 
+  /** Apply pending edits and return the updated YAML, preserving untouched text. */
   toString(): string {
     this.#flush();
     return this.#source;
   }
 
+  /** Documents are created by the document parsing functions. */
   constructor(
     source: string | Uint8Array,
     version: YAMLVersion,
@@ -359,7 +451,10 @@ export class YAMLDocument {
     };
   }
 
-  /** Read a resolved JavaScript value without advancing the event iterator. */
+  /**
+   * Resolve the value at a path, or return `undefined` if the path is missing.
+   * Pass `[]` to resolve the entire document into a JavaScript value.
+   */
   getValue(path: readonly (string | number)[]): unknown {
     this.#ensureScanned();
     return this.#readValue(path);
@@ -379,7 +474,7 @@ export class YAMLDocument {
     );
   }
 
-  /** Set or create a value in this document. */
+  /** Set or create a value at a key, index or path and return this document. */
   set(key: DocumentPath, value: unknown): this {
     return this.#set(asPath(key), value);
   }
@@ -407,7 +502,7 @@ export class YAMLDocument {
     return first.id !== 0 && first.depth === path.length;
   }
 
-  /** Return a live handle to the node at a source path. */
+  /** Return a live node handle, or `undefined` if the key, index or path is missing. */
   get(key: DocumentPath): DocumentNode | undefined {
     return this.#get([...asPath(key)]);
   }
@@ -793,6 +888,7 @@ export class YAMLDocument {
     return true;
   }
 
+  /** Iterate over a snapshot of the document's events after applying pending edits. */
   events() {
     this.#ensureScanned();
     return this.#events();

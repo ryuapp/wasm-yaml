@@ -87,10 +87,21 @@ export function sourcePosition(bytes: ArrayLike<number>, offset: number, version
   return { line, column };
 }
 
+/** A YAML syntax or resolution failure with its location in the input. */
 export class YAMLParseError extends SyntaxError {
+  /** Zero-based byte offset of the error in the parser input. */
   readonly byteOffset: number;
+  /** One-based line number. */
   readonly line: number;
+  /** One-based column counted in Unicode code points. */
   readonly column: number;
+  /**
+   * Create an error at a byte offset.
+   * @param message - Description of the failure.
+   * @param bytes - UTF-8 source used to compute the line and column.
+   * @param offset - Zero-based byte offset in the source.
+   * @param version - Determines which line breaks are recognized.
+   */
   constructor(message = "", bytes: ArrayLike<number> = [], offset = 0, version?: YAMLVersion) {
     super(message);
     this.name = "YAMLParseError";
@@ -101,7 +112,9 @@ export class YAMLParseError extends SyntaxError {
   }
 }
 
+/** A YAML warning with the same source coordinates as {@link YAMLParseError}. */
 export class YAMLWarning extends YAMLParseError {
+  /** Create a warning at the specified byte offset in a UTF-8 source. */
   constructor(message = "", bytes: ArrayLike<number> = [], offset = 0, version?: YAMLVersion) {
     super(message, bytes, offset, version);
     this.name = "YAMLWarning";
@@ -334,11 +347,26 @@ export function scanInput<T extends TextPages = never>(
   return { root, bytes, sourceText, offsets };
 }
 
+/**
+ * Reuse a Wasm parser instance across multiple calls.
+ * Use a `using` declaration to release the instance when leaving its scope.
+ *
+ * @example
+ * ```ts
+ * using yaml = new YAML();
+ * const first = yaml.parse("port: 80");
+ * const second = yaml.parse("port: 443");
+ * ```
+ */
 export class YAML implements Disposable {
   #parser: ParserExports | null = createParserInstance();
   #currentInstance = () => this.#parser;
   #version: YAMLVersion;
 
+  /**
+   * Create a Wasm instance with an optional default YAML version.
+   * Per-call options override this default.
+   */
   constructor(options?: Pick<ParseOptions, "version">) {
     this.#version = options?.version ?? defaultVersion;
     versionCode(this.#version);
@@ -386,6 +414,10 @@ export class YAML implements Disposable {
     return { root, config, parser, bytes, sourceText, offsets, partEnd };
   }
 
+  /**
+   * Scan the entire input and iterate over a snapshot of its events.
+   * The iterator remains valid after another parse or disposal of this instance.
+   */
   parseEvents(source: string | Uint8Array, options?: Pick<ParseOptions, "version">) {
     const version = options?.version ?? this.#version;
     if (!this.#parser) throw new TypeError("YAML instance has been disposed");
@@ -401,6 +433,7 @@ export class YAML implements Disposable {
     );
   }
 
+  /** Open one editable document that preserves comments and untouched formatting. */
   parseDocument(
     source: string | Uint8Array,
     options?: Pick<ParseOptions, "version">,
@@ -409,6 +442,7 @@ export class YAML implements Disposable {
     return new YAMLDocument(source, options?.version ?? this.#version, this.#currentInstance);
   }
 
+  /** Open independently editable documents in source order. */
   parseAllDocuments(
     source: string | Uint8Array,
     options?: Pick<ParseOptions, "version">,
@@ -433,6 +467,10 @@ export class YAML implements Disposable {
     return documents;
   }
 
+  /**
+   * Parse YAML text or encoded bytes into a JavaScript value.
+   * An empty stream returns `null`. Use `parseAll()` for multiple documents.
+   */
   parse(source: string | Uint8Array, options?: ParseOptions): unknown {
     const settings = parseOptions(options, this.#version);
     if (source instanceof Uint8Array && source.length > 2 * mappingWindowSize) {
@@ -534,6 +572,7 @@ export class YAML implements Disposable {
     }
   }
 
+  /** Parse a stream of YAML text or encoded bytes into one JavaScript value per document. */
   parseAll(source: string | Uint8Array, options?: ParseOptions): unknown[] {
     const { root, config, parser, bytes, sourceText, offsets } = this.#scan(
       source,
@@ -557,6 +596,10 @@ export class YAML implements Disposable {
     return documents;
   }
 
+  /**
+   * Serialize a value as YAML with a trailing newline. A non-default instance
+   * version also emits a version directive unless overridden for this call.
+   */
   stringify(value: unknown, options?: StringifyOptions): string {
     return stringify(
       value,
@@ -564,6 +607,7 @@ export class YAML implements Disposable {
     );
   }
 
+  /** Release the Wasm instance. Subsequent parsing calls throw a TypeError. */
   [Symbol.dispose]() {
     this.#parser = null;
   }
