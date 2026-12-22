@@ -100,7 +100,22 @@ export class SourceLines {
   }
 }
 
-function horizontal(byte: number) {
+export function normalizeBreaks(text: string, legacy: boolean) {
+  const normalized = text.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+  return legacy
+    ? normalized.replaceAll("\u0085", "\n").replaceAll("\u2028", "\n").replaceAll("\u2029", "\n")
+    : normalized;
+}
+
+export function hasBreak(text: string, legacy = false) {
+  return (
+    text.includes("\n") ||
+    text.includes("\r") ||
+    (legacy && (text.includes("\u0085") || text.includes("\u2028") || text.includes("\u2029")))
+  );
+}
+
+export function horizontal(byte: number) {
   return byte === 32 || byte === 9;
 }
 
@@ -313,15 +328,15 @@ export function beforeCommentEdit(
   value: string | null,
 ): SourceEdit {
   const line = lines.start(entry);
-  const prefix = decoder.decode(lines.bytes.subarray(line, entry));
-  const ownLine = /^[ \t]*$/.test(prefix);
-  const indent = ownLine ? prefix : " ".repeat(entry - line);
+  const prefix = lines.bytes.subarray(line, entry);
+  const ownLine = prefix.every(horizontal);
+  const indent = ownLine ? decoder.decode(prefix) : " ".repeat(entry - line);
   const newline = lines.newline(line);
   const end = ownLine ? line : entry;
   const start = ownLine ? precedingComments(lines, comments, line, indent) : entry;
   let text = "";
   if (value !== null) {
-    const rows = value.split(lines.legacy ? /\r\n|[\r\n\u0085\u2028\u2029]/ : /\r\n|[\r\n]/);
+    const rows = normalizeBreaks(value, lines.legacy).split("\n");
     text = rows.map((row) => indent + commentText(row) + newline).join("");
     if (!ownLine) text = newline + text + indent;
   }
@@ -349,7 +364,7 @@ export function afterCommentEdit(
   if (sibling !== undefined && stop === lines.start(sibling)) stop = start;
   if (value === null) return { range: [start, stop], text: "" };
   const newline = lines.newline(start);
-  const rows = value.split(lines.legacy ? /\r\n|[\r\n\u0085\u2028\u2029]/ : /\r\n|[\r\n]/);
+  const rows = normalizeBreaks(value, lines.legacy).split("\n");
   let text = rows.map((row) => indent + commentText(row)).join(newline);
   if (!lines.breakBefore(start)) text = newline + text;
   if (stop < bytes.length || lines.breakBefore(stop)) text += newline;
@@ -365,7 +380,7 @@ export function inlineCommentEdit(
   blockCollection: boolean,
 ): SourceEdit {
   const { bytes } = lines;
-  if (value !== null && (lines.legacy ? /[\r\n\u0085\u2028\u2029]/ : /[\r\n]/).test(value))
+  if (value !== null && hasBreak(value, lines.legacy))
     throw new TypeError("An inline comment must fit on one line");
   let end = at;
   while (horizontal(bytes[end])) end++;

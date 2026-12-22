@@ -1,6 +1,28 @@
 import { expect, test } from "@rstest/core";
 import { parseDocument } from "wasm-yaml";
 
+test("node properties distinguish tag delimiters from verbatim URI punctuation", () => {
+  const doc = parseDocument("x: 1\n");
+  const node = doc.get("x")!;
+  expect(() => {
+    node.anchor = "";
+  }).toThrow(/anchor/);
+  for (const tag of ["!bad name", "!a,b", "!<a<,b>", "!<a>,b>"])
+    expect(() => {
+      node.tag = tag;
+    }).toThrow(/tag/);
+  node.tag = "!<tag:yaml.org,2002:str>";
+  expect(doc.toString()).toContain("!<tag:yaml.org,2002:str>");
+});
+
+test("single quotes preserve tabs and switch to escapes for noncharacters", () => {
+  const doc = parseDocument("x: 'old'\n");
+  doc.set("x", "a\tb");
+  expect(doc.toString()).toBe("x: 'a\tb'\n");
+  doc.set("x", "a\ufffe");
+  expect(doc.toString()).toBe('x: "a\\ufffe"\n');
+});
+
 test("moving a block scalar across EOF preserves the final newline of its value", () => {
   for (const source of [
     "- |\n  a\n- b",

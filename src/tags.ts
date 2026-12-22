@@ -15,6 +15,42 @@ export const tagUri = {
   float: tagPrefix + "float",
 };
 
+function letter(c: number) {
+  return (c | 32) >= 97 && (c | 32) <= 122;
+}
+
+function alphanumeric(c: number) {
+  return letter(c) || (c >= 48 && c <= 57);
+}
+
+function validHandle(handle: string) {
+  if (!handle.startsWith("!") || !handle.endsWith("!")) return false;
+  for (let i = 1; i < handle.length - 1; i++) {
+    if (handle[i] !== "-" && !alphanumeric(handle.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+function validUri(uri: string) {
+  const local = uri.startsWith("!");
+  if (local ? uri.length < 2 : !letter(uri.charCodeAt(0))) return false;
+  let scheme = !local;
+  for (let i = 1; i < uri.length; i++) {
+    if (alphanumeric(uri.charCodeAt(i))) continue;
+    if (uri[i] === ":") scheme = false;
+    else if (!(scheme ? "+.-" : "#;/?@&=+$,_.!~*'()[]%-").includes(uri[i])) return false;
+  }
+  return !scheme;
+}
+
+function validTagDate(date: string) {
+  if (date.length !== 4 && date.length !== 7 && date.length !== 10) return false;
+  for (let i = 0; i < date.length; i++) {
+    if (i === 4 || i === 7 ? date[i] !== "-" : !"0123456789".includes(date[i])) return false;
+  }
+  return true;
+}
+
 export function readTagDirectives(
   first: number,
   read: (id: number, offset: number) => number,
@@ -24,7 +60,7 @@ export function readTagDirectives(
   const handles = new Map<string, string>();
   for (let id = first; id; id = read(id, 16)) {
     const handle = text(read(id, 4), read(id, 8));
-    if (!/^!(?:!|[a-zA-Z0-9-]+!)?$/.test(handle) || handles.has(handle)) {
+    if (!validHandle(handle) || handles.has(handle)) {
       fail(id, "Invalid or duplicate YAML tag handle");
     }
     handles.set(handle, text(read(id, 12), read(id, 20)));
@@ -41,10 +77,7 @@ export function resolveTag(
   let uri;
   if (token.startsWith("!<")) {
     uri = token.slice(2, -1);
-    if (
-      !/^(?:!.+|[A-Za-z][A-Za-z0-9+.-]*:.*)$/.test(uri) ||
-      /[^A-Za-z0-9#;/?:@&=+$,_.!~*'()[\]%-]/.test(uri)
-    ) {
+    if (!validUri(uri)) {
       fail("Invalid YAML verbatim tag");
     }
   } else {
@@ -87,10 +120,22 @@ export function resolveLegacyTag(
   if (name[0] === "!") tag = "tag:private.yaml.org,2002:" + name.slice(1);
   else if (!name.includes("/") && !name.includes(":")) tag = tagPrefix + name;
   else {
-    const match = /^([^/,]+)(?:,(\d{4}(?:-\d{2}(?:-\d{2})?)?))?\/(.+)$/.exec(name);
-    if (!match) fail("Invalid YAML 1.0 tag");
-    const [, domain, date, suffix] = match;
-    tag = "tag:" + (date ? domain + "," + date : domain + ".yaml.org,2002") + ":" + suffix;
+    const slash = name.indexOf("/");
+    const authority = name.slice(0, slash);
+    const comma = authority.indexOf(",");
+    const suffix = name.slice(slash + 1);
+    if (
+      slash < 1 ||
+      !suffix ||
+      comma === 0 ||
+      (comma >= 0 && !validTagDate(authority.slice(comma + 1))) ||
+      suffix.includes("\n") ||
+      suffix.includes("\r") ||
+      suffix.includes("\u2028") ||
+      suffix.includes("\u2029")
+    )
+      fail("Invalid YAML 1.0 tag");
+    tag = "tag:" + authority + (comma < 0 ? ".yaml.org,2002" : "") + ":" + suffix;
   }
   return { tag, prefix };
 }

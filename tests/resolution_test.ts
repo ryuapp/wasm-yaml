@@ -2,7 +2,79 @@ import { expect, test } from "@rstest/core";
 import { YAML, stringify } from "wasm-yaml";
 import { parseOptions, plainType, scanInput, createParserInstance } from "../src/runtime.ts";
 import { versionName, legacyType } from "../src/versions.ts";
-import { resolveTag, resolveLegacyTag } from "../src/tags.ts";
+import { readTagDirectives, resolveTag, resolveLegacyTag } from "../src/tags.ts";
+
+test("numeric spellings are quoted according to the selected schema", () => {
+  for (const text of ["0o17", "0xFa", "+123"]) expect(plainType(text, "core")).toBe("int");
+  for (const text of ["-.Inf", ".INF", ".NaN", "1.", ".1e2"])
+    expect(plainType(text, "core")).toBe("float");
+  for (const text of ["0x", "0x@", "0xg", "0o8", "0x1_", "0b11", "+0xA", "1e", ".", "1.2.3"])
+    expect(plainType(text, "core")).toBe("str");
+  for (const text of ["1.", ".5", "01", "+1", "0x1", "1e+"])
+    expect(plainType(text, "json")).toBeUndefined();
+  expect(plainType("-0.1e+2", "json")).toBe("float");
+  for (const text of ["+0b1_1", "-0xF_f", "07_0", "1_0:2:59", "1:00"])
+    expect(legacyType(text)).toBe("int");
+  for (const text of ["1:2.3", "0:5.0", "1_0.0_1e-2", ".1_"])
+    expect(legacyType(text)).toBe("float");
+  for (const text of [
+    "08",
+    "_1",
+    "_",
+    "0:1",
+    "1:60",
+    "1:x",
+    "_1:1",
+    "1:",
+    "0b2",
+    "_.__",
+    "1:12.1e3",
+    "1" + ":59".repeat(10000) + "x",
+  ])
+    expect(legacyType(text)).toBe("str");
+  expect(stringify("a #b")).toContain('"a #b"');
+});
+
+test("legacy timestamp fields and zone boundaries", () => {
+  const prefix = "2000-02-29";
+  for (const time of ["T1:02:03", " 23:59:59.5 Z", "t00:00:00-1", "T00:00:00+23:59"])
+    expect(legacyType(prefix + time)).toBe("timestamp");
+  for (const time of [
+    "x",
+    "T24:00:00",
+    "T1:60:00",
+    "T1:00:60",
+    "T1:00:00X",
+    "T1:00:00+24",
+    "T1:00:00+00:60",
+  ])
+    expect(legacyType(prefix + time)).toBe("str");
+});
+
+test("tag handles, URI schemes and legacy authority dates are validated", () => {
+  function fail(message: string): never {
+    throw new Error(message);
+  }
+  for (const invalid of ["!<a|b:c>", "!<a:b|c>"])
+    expect(() => resolveTag(invalid, undefined, fail)).toThrow(/verbatim/);
+  expect(resolveTag("!<a+b.1:c/d>", undefined, fail)).toBe("a+b.1:c/d");
+  for (const handle of ["a!", "!a", "!a_b!"]) {
+    expect(() =>
+      readTagDirectives(
+        1,
+        () => 0,
+        () => handle,
+        (_, message) => fail(message),
+      ),
+    ).toThrow(/handle/);
+  }
+  for (const date of ["2000", "2000-01", "2000-01-02"])
+    expect(resolveLegacyTag("!example," + date + "/x", undefined, fail).tag).toBe(
+      "tag:example," + date + ":x",
+    );
+  for (const date of ["20", "20ab", "2000_01", "2000-01_02"])
+    expect(() => resolveLegacyTag("!example," + date + "/x", undefined, fail)).toThrow(/YAML 1.0/);
+});
 
 test("invalid runtime options produce actionable errors", () => {
   using yaml = new YAML();

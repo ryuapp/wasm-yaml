@@ -20,8 +20,11 @@ import {
   YAMLParseError,
 } from "./runtime.ts";
 import { scalarText } from "./scalar-text.ts";
-import { quote, stringifyFragment } from "./emitter.ts";
+import { flowIndicator, quote, stringifyFragment } from "./emitter.ts";
 import {
+  hasBreak,
+  horizontal,
+  normalizeBreaks,
   beforeCommentEdit,
   afterCommentEdit,
   inlineCommentEdit,
@@ -445,9 +448,8 @@ export class YAMLDocument {
       const edit = commentEdit(loc, before, value ?? null);
       if (!edit) throw new RangeError("A root block collection has no inline comment position");
       if (batch) {
-        const normalized = value
-          ?.toWellFormed()
-          .replace(isLegacy(loc.version) ? /\r\n|[\r\u0085\u2028\u2029]/g : /\r\n?/g, "\n");
+        const normalized =
+          value == null ? undefined : normalizeBreaks(value.toWellFormed(), isLegacy(loc.version));
         doc.#edits.set(commentKey(loc, before), { edit, value: normalized });
       } else doc.#layoutEdit = edit;
     }
@@ -649,7 +651,7 @@ export class YAMLDocument {
             loc,
             path,
             value,
-            typeof value === "string" && /[\r\n]/.test(value) ? "double" : undefined,
+            typeof value === "string" && hasBreak(value) ? "double" : undefined,
           );
           return;
         }
@@ -725,8 +727,7 @@ export class YAMLDocument {
           if (typeof value === "string") {
             let text: string | undefined;
             if (style === "double") text = quote(value);
-            else if (style === "single" && !/[\p{Cc}\u2028\u2029]/u.test(value))
-              text = singleQuote(value);
+            else if (style === "single" && canSingleQuote(value, false)) text = singleQuote(value);
             else if (style === "plain" && stringifyFragment(value, loc.version) === value)
               text = value;
             if (text !== undefined) {
@@ -1005,7 +1006,7 @@ function collectionStyleEdit(
       parent &&
       (read(parent) & 255) === 5 &&
       indicator &&
-      /^[ \t]*\r?\n *$/.test(reader.readText(indicator, start))
+      singleLineGap(reader.readText(indicator, start))
     ) {
       start = indicator;
       prefix = " ";
@@ -1046,14 +1047,14 @@ function collectionStyleEdit(
       const close = read(node, 8) >>> 1;
       if (close) {
         const source = reader.readText(read(node, 4), close);
-        if (!/[\r\n]/.test(source)) return props + source;
+        if (!hasBreak(source)) return props + source;
       }
       return props + render(node, true);
     }
     const [from, to] = nodeRange(node, read);
     if (from === to) return props + (builtinTag(raw, read) === "str" ? '""' : "null");
     const source = reader.readText(from, to);
-    if (kind === 6 || /[\r\n]/.test(source) || (kind === 1 && /[,[\]{}]|:$/.test(source))) {
+    if (kind === 6 || hasBreak(source) || (kind === 1 && hasFlowDelimiter(source))) {
       const value = scalarText(node, kind, read, reader.readText, bytes, (message) => {
         throw new YAMLParseError(message, bytes, from, loc.version);
       });
@@ -1141,7 +1142,13 @@ function scalarStyleEdit(
     let body = "";
     let previous = "";
     for (const row of rows) {
-      if (row && style === "folded" && previous && !/^[ \t]/.test(previous) && !/^[ \t]/.test(row))
+      if (
+        row &&
+        style === "folded" &&
+        previous &&
+        !horizontal(previous.charCodeAt(0)) &&
+        !horizontal(row.charCodeAt(0))
+      )
         body += newline;
       body += indent + row + newline;
       if (row) previous = row;
@@ -1150,7 +1157,7 @@ function scalarStyleEdit(
   } else {
     if (style === "double") text = quote(value);
     else if (style === "plain" || style === "single") {
-      text = value.replace(/\n+/g, (breaks) => newline.repeat(breaks.length + 1) + indent);
+      text = foldLines(value, newline, indent);
       if (style === "single") text = singleQuote(text);
     } else throw new TypeError("Unknown YAML scalar style");
     if (kind === 6) text += suffix + (lines.breakBefore(end) ? newline : "");
@@ -1161,6 +1168,64 @@ function scalarStyleEdit(
 function scalarStyle(kind: number, first: number): Scalar["style"] {
   if (kind === 6) return first === 124 ? "literal" : "folded";
   return kind === 3 ? "double" : kind === 2 ? "single" : "plain";
+}
+
+function validTagToken(token: string) {
+  if (!token.startsWith("!")) return false;
+  let verbatim = token.startsWith("!<") && token.endsWith(">") && token.length > 3;
+  let shorthand = true;
+  for (let i = 1; i < token.length; i++) {
+    if (!token[i].trim()) return false;
+    if (flowIndicator(token.charCodeAt(i))) shorthand = false;
+    if (i > 1 && i < token.length - 1 && (token[i] === "<" || token[i] === ">")) verbatim = false;
+  }
+  return verbatim || shorthand;
+}
+
+function singleLineGap(text: string) {
+  let i = 0;
+  while (horizontal(text.charCodeAt(i))) i++;
+  if (text[i] === "\r") i++;
+  if (text[i++] !== "\n") return false;
+  while (text[i] === " ") i++;
+  return i === text.length;
+}
+
+function hasFlowDelimiter(text: string) {
+  for (const char of text) if (flowIndicator(char.charCodeAt(0))) return true;
+  return text.endsWith(":");
+}
+
+function foldLines(text: string, newline: string, indent: string) {
+  let result = "";
+  let start = 0;
+  for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", start)) {
+    let end = i + 1;
+    while (text[end] === "\n") end++;
+    result += text.slice(start, i) + newline.repeat(end - i + 1) + indent;
+    start = end;
+  }
+  return result + text.slice(start);
+}
+
+function control(c: number) {
+  return c < 32 || (c >= 127 && c <= 159);
+}
+
+function canSingleQuote(text: string, multiline: boolean) {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (multiline) {
+      if (c === 9) continue;
+      if (c === 10) {
+        if (horizontal(text.charCodeAt(i - 1)) || horizontal(text.charCodeAt(i + 1))) return false;
+        continue;
+      }
+      if (c >= 0xfffe) return false;
+    }
+    if (control(c) || c === 0x2028 || c === 0x2029) return false;
+  }
+  return true;
 }
 
 function singleQuote(value: string) {
@@ -1176,13 +1241,12 @@ function quotedReplacement(
   if (style === "double") return quote(value);
   if (style !== "single") return;
   // Single quotes cannot escape control characters or whitespace lost to line folding.
-  if (/(?![\t\n])\p{Cc}|[\u2028\u2029\ufffe\uffff]|[ \t]\n|\n[ \t]/u.test(value))
-    return quote(value);
+  if (!canSingleQuote(value, true)) return quote(value);
   if (value.includes("\n")) {
     const entry = entryStart(loc);
     const newline = lines.newline(lines.start(entry));
     const indent = " ".repeat(2 + (loc.parent ? entry - lines.start(entry) : 0));
-    value = value.replace(/\n+/g, (breaks) => newline.repeat(breaks.length + 1) + indent);
+    value = foldLines(value, newline, indent);
   }
   return singleQuote(value.toWellFormed());
 }
@@ -1383,7 +1447,11 @@ function propertyToken(loc: Location, kind: number) {
 }
 
 function validateName(name: string) {
-  if (!name || /[\s\p{Cc},[\]{}]/u.test(name)) throw new RangeError("Invalid anchor name");
+  if (!name) throw new RangeError("Invalid anchor name");
+  for (const char of name) {
+    if (!char.trim() || control(char.charCodeAt(0)) || flowIndicator(char.charCodeAt(0)))
+      throw new RangeError("Invalid anchor name");
+  }
 }
 
 function propertyEdits(loc: Location, kind: 8 | 10, token: string | null): SourceEdit[] {
@@ -1402,7 +1470,7 @@ function propertyEdits(loc: Location, kind: 8 | 10, token: string | null): Sourc
         edits.push({ range: aliasRange(node, read), text: "*" + token });
     });
     token = "&" + token;
-  } else if (token !== null && !/^!(?:<[^<>\s]+>|[^\s,[\]{}]*)$/u.test(token)) {
+  } else if (token !== null && !validTagToken(token)) {
     throw new RangeError("Expected an explicit YAML tag");
   }
   if (existing) {

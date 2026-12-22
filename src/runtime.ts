@@ -3,7 +3,14 @@ import { parserModule } from "./source.js";
 import { encodeBase64 } from "./base64.ts";
 import { scalarText } from "./scalar-text.ts";
 import { readTagDirectives, resolveLegacyTag, resolveTag, tagPrefix, tagUri } from "./tags.ts";
-import { defaultVersion, isLegacy, legacyType, versionCode, versionName } from "./versions.ts";
+import {
+  defaultVersion,
+  isLegacy,
+  legacyType,
+  numberType,
+  versionCode,
+  versionName,
+} from "./versions.ts";
 import { stringify } from "./emitter.ts";
 import { streamEvents, YAMLDocument } from "./parser.ts";
 
@@ -272,7 +279,12 @@ export function scanInput<T extends TextPages = never>(
   }
   if (typeof source === "string") {
     if (!source.isWellFormed()) {
-      const offset = encoder.encode(source.slice(0, source.search(/[\ud800-\udfff]/u)));
+      let end = 0;
+      for (const char of source) {
+        if (!char.isWellFormed()) break;
+        end += char.length;
+      }
+      const offset = encoder.encode(source.slice(0, end));
       throw new YAMLParseError("Invalid YAML source character", offset, offset.length, version);
     }
     sourceText = source;
@@ -581,11 +593,6 @@ export function validUtf8PrefixLength(bytes: Uint8Array) {
   return bytes.length;
 }
 
-const coreInteger = /^(?:[+-]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$/;
-const coreFloat = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
-const jsonInteger = /^-?(?:0|[1-9][0-9]*)$/;
-const jsonNumber = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
-
 export function plainType(text: string, schema: Schema | "legacy") {
   if (schema === "legacy") return legacyType(text);
   if (schema === "failsafe") return "str";
@@ -607,20 +614,13 @@ export function plainType(text: string, schema: Schema | "legacy") {
     }
     const first = text.charCodeAt(0);
     if ((first >= 48 && first <= 57) || first === 43 || first === 45 || first === 46) {
-      if (coreInteger.test(text)) return "int";
-      if (
-        coreFloat.test(text) ||
-        /^[+-]?\.(?:inf|Inf|INF)$/.test(text) ||
-        /^\.(?:nan|NaN|NAN)$/.test(text)
-      )
-        return "float";
+      return numberType(text, schema) ?? "str";
     }
     return "str";
   }
   if (!text || text === "null") return "null";
   if (text === "true" || text === "false") return "bool";
-  if (jsonInteger.test(text)) return "int";
-  if (jsonNumber.test(text)) return "float";
+  return numberType(text, schema);
 }
 
 export function createStringOffset(buffer: ArrayBuffer, offsets: number) {

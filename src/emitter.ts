@@ -1,4 +1,3 @@
-/* oxlint-disable no-control-regex -- YAML scalar quoting must detect control characters. */
 import type { StringifyOptions, YAMLNode, Scalar, YAMLMap, YAMLSeq } from "./types.ts";
 import { effectiveSchema, plainType } from "./runtime.ts";
 import { encodeBase64 } from "./base64.ts";
@@ -80,21 +79,44 @@ function nodeFromJS(value: unknown, source: string, rootAnchor: string) {
   }
 }
 
+function needsEscape(c: number) {
+  return (c >= 127 && c <= 159) || c === 0x2028 || c === 0x2029 || c === 0xfffe || c === 0xffff;
+}
+
 export function quote(text: string) {
-  return JSON.stringify(text.toWellFormed()).replace(
-    /[\x7f-\x9f\u2028\u2029\ufffe\uffff]/g,
-    (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
-  );
+  const quoted = JSON.stringify(text.toWellFormed());
+  let result = "";
+  let start = 0;
+  for (let i = 0; i < quoted.length; i++) {
+    const code = quoted.charCodeAt(i);
+    if (!needsEscape(code)) continue;
+    result += quoted.slice(start, i) + "\\u" + code.toString(16).padStart(4, "0");
+    start = i + 1;
+  }
+  return result + quoted.slice(start);
+}
+
+export function flowIndicator(code: number) {
+  // Comma, square brackets and braces delimit flow entries.
+  return code === 44 || code === 91 || code === 93 || code === 123 || code === 125;
 }
 
 function plainString(value: string, schema: ReturnType<typeof effectiveSchema>) {
-  return (
-    value.trim() === value &&
-    value.length > 0 &&
-    plainType(value, schema) === "str" &&
-    !/^(?:[-?:,[\]{}#&*!|>'"%@\x60]|\.\.\.(?:[ \t]|$))/.test(value) &&
-    !/[\x00-\x1f\x7f-\x9f\u2028\u2029\ufeff\ufffe\uffff,[\]{}]|:(?:\s|$)|\s#/.test(value)
-  );
+  if (
+    !value ||
+    value.trim() !== value ||
+    "-?:,[]{}#&*!|>'\"%@\x60".includes(value[0]) ||
+    (value.startsWith("...") && (value.length === 3 || value[3] === " " || value[3] === "\t")) ||
+    plainType(value, schema) !== "str"
+  )
+    return false;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 32 || needsEscape(c) || c === 0xfeff || flowIndicator(c)) return false;
+    if (c === 58 && (i + 1 === value.length || !value[i + 1].trim())) return false;
+    if (c === 35 && !value[i - 1].trim()) return false;
+  }
+  return true;
 }
 
 function scalar(node: Scalar, schema: ReturnType<typeof effectiveSchema>, legacyNumbers: boolean) {
@@ -126,7 +148,12 @@ export function stringify(value: unknown, options?: StringifyOptions): string {
 }
 
 export function needsExplicitKey(text: string): boolean {
-  return text.length > 1024 && /^.{1025}/su.test(text);
+  if (text.length <= 1024) return false;
+  let end = 0;
+  for (let count = 0; count < 1024 && end < text.length; count++) {
+    end += text.codePointAt(end)! > 0xffff ? 2 : 1;
+  }
+  return end < text.length;
 }
 
 /** A self-contained value for insertion into a block or flow collection. */
