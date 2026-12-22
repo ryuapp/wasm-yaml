@@ -1,3 +1,32 @@
+import type { CustomTag } from "./types.ts";
+
+const emptyTags: readonly CustomTag[] = Object.freeze([]);
+
+export function checkedTags(tags?: readonly CustomTag[]): readonly CustomTag[] {
+  if (tags === undefined) return emptyTags;
+  if (!Array.isArray(tags)) throw new TypeError("customTags must be an array");
+  for (const tag of tags) {
+    if (
+      typeof tag?.tag !== "string" ||
+      typeof tag.resolve !== "function" ||
+      (tag.collection !== undefined && tag.collection !== "map" && tag.collection !== "seq") ||
+      (tag.test !== undefined && !(tag.test instanceof RegExp)) ||
+      ((tag.identify !== undefined || tag.represent !== undefined) &&
+        (typeof tag.identify !== "function" || typeof tag.represent !== "function"))
+    )
+      throw new TypeError("Invalid customTags definition");
+  }
+  return tags.length ? tags.slice() : emptyTags;
+}
+
+export function tagToken(name: string, legacy: boolean) {
+  const encoded = encodeURI(name);
+  if (!validUri(encoded)) throw new TypeError("Invalid custom tag name");
+  if (!legacy && encoded.startsWith("!") && !encoded.includes("!", 1) && !encoded.includes(","))
+    return encoded;
+  return "!<" + encoded + ">";
+}
+
 export const tagPrefix = "tag:yaml.org,2002:";
 export const tagUri = {
   seq: tagPrefix + "seq",

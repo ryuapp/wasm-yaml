@@ -1,8 +1,15 @@
-import type { ParseOptions, ScalarTag, Schema, StringifyOptions, YAMLVersion } from "./types.ts";
+import type { ParseOptions, Schema, StringifyOptions, YAMLVersion } from "./types.ts";
 import { parserModule } from "./source.js";
 import { encodeBase64 } from "./base64.ts";
 import { scalarText } from "./scalar-text.ts";
-import { readTagDirectives, resolveLegacyTag, resolveTag, tagPrefix, tagUri } from "./tags.ts";
+import {
+  checkedTags,
+  readTagDirectives,
+  resolveLegacyTag,
+  resolveTag,
+  tagPrefix,
+  tagUri,
+} from "./tags.ts";
 import {
   defaultVersion,
   isLegacy,
@@ -35,7 +42,6 @@ const builtinNames = [
   "map",
   "set",
 ];
-const noCustomTags: readonly ScalarTag[] = Object.freeze([]);
 const maxMergeWork = 100_000;
 const maxKeyProjectionWork = 4_194_304;
 const maxGraphDepth = 256;
@@ -143,23 +149,10 @@ export function parseOptions(
   if (!Number.isSafeInteger(maxAliasCount) || maxAliasCount < 0) {
     throw new RangeError("maxAliasCount must be a non-negative safe integer");
   }
-  const customTags = options?.customTags ?? noCustomTags;
-  if (
-    customTags !== noCustomTags &&
-    (!Array.isArray(customTags) ||
-      customTags.some(
-        (tag) =>
-          typeof tag?.tag !== "string" ||
-          typeof tag.resolve !== "function" ||
-          (tag.test !== undefined && !(tag.test instanceof RegExp)),
-      ))
-  ) {
-    throw new TypeError("customTags must contain scalar tag definitions");
-  }
+  const tags = checkedTags(options?.customTags);
   if (options?.mapKey !== undefined && typeof options.mapKey !== "function") {
     throw new TypeError("mapKey must be a function");
   }
-  const tags: readonly ScalarTag[] = customTags.length ? customTags.slice() : noCustomTags;
   return {
     schema,
     version,
@@ -1411,6 +1404,20 @@ export function materialize(
     anchor: number,
     prefix: string | undefined,
     forceMap: boolean,
+    asSet: false,
+  ): Map<unknown, unknown> | Record<string, unknown>;
+  function mappingValue(
+    id: number,
+    anchor: number,
+    prefix: string | undefined,
+    forceMap: boolean,
+    asSet: boolean,
+  ): Map<unknown, unknown> | Record<string, unknown> | Set<unknown>;
+  function mappingValue(
+    id: number,
+    anchor: number,
+    prefix: string | undefined,
+    forceMap: boolean,
     asSet: boolean,
   ) {
     const keepKeys = useMap || forceMap || asSet;
@@ -1590,6 +1597,31 @@ export function materialize(
       return content;
     }
     if (!forceMap && selectedCollections?.has(id)) return selectedCollections.get(id);
+    if (explicit && customTags.length && (tag === 4 || tag === 5)) {
+      const definition = customTags.find(
+        (candidate) =>
+          candidate.tag === explicit && candidate.collection === (tag === 4 ? "seq" : "map"),
+      );
+      if (definition?.collection) {
+        const onError = (message: string) => fail(id, message);
+        let source;
+        let resolved;
+        if (definition.collection === "seq") {
+          source = sequenceValue(id, anchor, prefix);
+          resolved = definition.resolve(source, onError, options);
+        } else {
+          source = mappingValue(id, anchor, prefix, forceMap, false);
+          resolved = definition.resolve(source, onError, options);
+        }
+        if (anchor) {
+          // An alias inside this collection already points to the original container.
+          if (aliasCounts[anchor] && resolved !== source)
+            fail(id, "Cannot replace a self-referencing tagged collection");
+          anchored.set(anchor, resolved);
+        }
+        return resolved;
+      }
+    }
     if (tag === 4) {
       if (ordered || pairs) return orderedEntries(id, anchor, prefix, ordered);
       return sequenceValue(id, anchor, prefix);
@@ -1598,13 +1630,14 @@ export function materialize(
     if (customTags.length) {
       let content;
       const definition = customTags.find((candidate) => {
+        if (candidate.collection) return false;
         if (explicit) return candidate.tag === explicit;
         if (tag !== 1 || !candidate.default || !candidate.test) return false;
         content ??= contentOf(id, tag);
         candidate.test.lastIndex = 0;
         return candidate.test.test(content);
       });
-      if (definition) {
+      if (definition && !definition.collection) {
         const resolved = definition.resolve(
           content ?? contentOf(id, tag),
           (message) => fail(id, message),

@@ -1,7 +1,7 @@
-import type { StringifyOptions, YAMLNode, Scalar, YAMLMap, YAMLSeq } from "./types.ts";
+import type { CustomTag, StringifyOptions, YAMLNode, Scalar, YAMLMap, YAMLSeq } from "./types.ts";
 import { effectiveSchema, plainType } from "./runtime.ts";
 import { encodeBase64 } from "./base64.ts";
-import { tagPrefix } from "./tags.ts";
+import { checkedTags, tagPrefix, tagToken } from "./tags.ts";
 import { defaultVersion, isLegacy, numberText, versionCode } from "./versions.ts";
 
 function primitive(value: unknown): Scalar {
@@ -20,7 +20,27 @@ function primitive(value: unknown): Scalar {
   throw new TypeError("Cannot stringify a " + typeof value + " as YAML");
 }
 
-function nodeFromJS(value: unknown, source: string, rootAnchor: string) {
+function isMapping(value: unknown) {
+  if (value instanceof Map) return true;
+  if (value === null || typeof value !== "object") return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function matchesImplicitTag(tags: readonly CustomTag[], text: string) {
+  return tags.some((tag) => {
+    if (tag.collection || !tag.default || !tag.test) return false;
+    tag.test.lastIndex = 0;
+    return tag.test.test(text);
+  });
+}
+
+function nodeFromJS(
+  value: unknown,
+  source: string,
+  rootAnchor: string,
+  tags: readonly CustomTag[],
+) {
   const seen = new Map<object, YAMLNode>();
   let counter = 0;
   const rootValue = value;
@@ -29,8 +49,8 @@ function nodeFromJS(value: unknown, source: string, rootAnchor: string) {
   return root;
 
   function visit(value: unknown): YAMLNode {
-    if (!value || typeof value !== "object") return primitive(value);
-    const existing = seen.get(value);
+    const original = value !== null && typeof value === "object" ? value : undefined;
+    const existing = original && seen.get(original);
     if (existing) {
       if (!existing.anchor) {
         if (value === rootValue && rootAnchor) existing.anchor = rootAnchor;
@@ -41,6 +61,31 @@ function nodeFromJS(value: unknown, source: string, rootAnchor: string) {
         }
       }
       return { type: "alias", name: existing.anchor };
+    }
+    for (const tag of tags) {
+      if (!tag.identify?.(value)) continue;
+      const data = tag.represent!(value);
+      if (
+        (tag.collection === "seq" && !Array.isArray(data)) ||
+        (tag.collection === "map" && !isMapping(data)) ||
+        (!tag.collection && typeof data !== "string")
+      )
+        throw new TypeError("Invalid representation for " + tag.tag);
+      const node = build(data, original);
+      node.tag = tag.tag;
+      return node;
+    }
+    return build(value, original);
+  }
+
+  // Remember the source object before visiting children of its representation.
+  function build(value: unknown, original: object | undefined): YAMLNode {
+    if (!value || typeof value !== "object") {
+      const node = primitive(value);
+      if (original) seen.set(original, node);
+      if (tags.length && typeof value === "string" && matchesImplicitTag(tags, value))
+        node.style = "double";
+      return node;
     }
     if (value instanceof Date || value instanceof Uint8Array) {
       const binary = value instanceof Uint8Array;
@@ -56,18 +101,17 @@ function nodeFromJS(value: unknown, source: string, rootAnchor: string) {
     }
     if (Array.isArray(value)) {
       const node: YAMLSeq = { type: "seq", items: [], flow: false };
-      seen.set(value, node);
+      if (original) seen.set(original, node);
       for (const item of value) node.items.push(visit(item));
       return node;
     }
     const node: YAMLMap = { type: "map", items: [], flow: false };
-    seen.set(value, node);
+    if (original) seen.set(original, node);
     if (value instanceof Set) {
       node.tag = "tag:yaml.org,2002:set";
       for (const key of value) node.items.push({ key: visit(key), value: primitive(null) });
     } else {
-      const proto = Object.getPrototypeOf(value);
-      if (!(value instanceof Map) && proto !== Object.prototype && proto !== null) {
+      if (!isMapping(value)) {
         throw new TypeError("Expected a plain object, Map, array, or YAML scalar");
       }
       const entries = value instanceof Map ? value : Object.entries(value);
@@ -126,7 +170,9 @@ function scalar(node: Scalar, schema: ReturnType<typeof effectiveSchema>, legacy
   if (value instanceof Uint8Array) return quote(encodeBase64(value));
   if (typeof value === "number") return numberText(value, legacyNumbers);
   if (typeof value === "string")
-    return value !== "<<" && plainString(value, schema) ? value : quote(value);
+    return node.style === "plain" && value !== "<<" && plainString(value, schema)
+      ? value
+      : quote(value);
   return String(value);
 }
 
@@ -189,7 +235,8 @@ function emitValue(
   rootAnchor = "",
   verbatim = false,
 ): string {
-  const root = nodeFromJS(value, source, rootAnchor);
+  const tags = checkedTags(options?.customTags);
+  const root = nodeFromJS(value, source, rootAnchor, tags);
   const width = options?.indent ?? 2;
   if (!Number.isSafeInteger(width) || width < 1 || width > 64)
     throw new RangeError("indent must be an integer from 1 to 64");
@@ -206,11 +253,20 @@ function emitValue(
   function properties(node: YAMLNode) {
     const fields: string[] = [];
     if (node.anchor) fields.push("&" + node.anchor);
-    if (node.tag) fields.push(builtinTag(node.tag.slice(tagPrefix.length)));
+    if (node.tag !== undefined)
+      fields.push(
+        node.tag === tagPrefix + "binary" || node.tag === tagPrefix + "set"
+          ? builtinTag(node.tag.slice(tagPrefix.length))
+          : tagToken(node.tag, version === "1.0"),
+      );
     else if (node.type === "scalar" && typeof node.value !== "string") {
       const text = scalar(node, schema, legacyNumbers);
       const type = node.value instanceof Date ? "timestamp" : plainType(text, "core");
-      if (type && type !== plainType(text, schema)) fields.push(builtinTag(type));
+      if (
+        type &&
+        (type !== plainType(text, schema) || (tags.length && matchesImplicitTag(tags, text)))
+      )
+        fields.push(builtinTag(type));
     }
     return fields.join(" ");
   }
