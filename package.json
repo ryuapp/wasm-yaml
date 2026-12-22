@@ -17,6 +17,7 @@
     "linkDirectory": false
   },
   "scripts": {
+    "release:notes": "node scripts/release-notes.ts",
     "bench": "pnpm build && vite build benchmarks && bun benchmarks/dist/parse.js",
     "build": "wat2wasm src/parser.wat -o src/parser.wasm && wasm-opt -O4 --always-inline-max-function-size=155 --enable-simd --enable-bulk-memory src/parser.wasm -o src/parser.wasm && rslib build && tsc -p tsconfig.build.json --emitDeclarationOnly",
     "test:setup": "node scripts/fetch-yaml-suite.ts",
