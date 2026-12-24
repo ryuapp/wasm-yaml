@@ -6,7 +6,7 @@ export interface SourceEdit {
   text: string;
 }
 
-const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const decoder = /*#__PURE__*/ new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export function applyEdit(bytes: Uint8Array, edits: readonly SourceEdit[]): string {
   let cursor = 0;

@@ -8,6 +8,7 @@
     "url": "git+https://github.com/ryuapp/wasm-yaml.git"
   },
   "type": "module",
+  "sideEffects": false,
   "exports": {
     "types": "./dist/index.d.ts",
     "default": "./dist/index.js"

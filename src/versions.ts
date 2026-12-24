@@ -28,8 +28,10 @@ export function numberText(value: number, legacy: boolean) {
     : text;
 }
 
-const legacyBooleans = new Set(
-  "y Y yes Yes YES true True TRUE on On ON n N no No NO false False FALSE off Off OFF".split(" "),
+const legacyBooleans = /*#__PURE__*/ new Set(
+  /*#__PURE__*/ "y Y yes Yes YES true True TRUE on On ON n N no No NO false False FALSE off Off OFF".split(
+    " ",
+  ),
 );
 
 function digit(code: number) {

@@ -20,8 +20,8 @@ import {
 } from "./versions.ts";
 import { streamEvents, YAMLDocument } from "./parser.ts";
 
-const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const encoder = /*#__PURE__*/ new TextEncoder();
+const decoder = /*#__PURE__*/ new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const recordSize = 28;
 export const singleLineString = 13;
 const plainStringRecord = (singleLineString << 8) | 1;

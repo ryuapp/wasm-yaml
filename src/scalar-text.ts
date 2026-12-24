@@ -1,4 +1,4 @@
-const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+const decoder = /*#__PURE__*/ new TextDecoder("utf-8", { ignoreBOM: true });
 
 export function scalarText(
   id: number,

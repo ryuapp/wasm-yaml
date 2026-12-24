@@ -1,6 +1,6 @@
 import type { CustomTag } from "./types.ts";
 
-const emptyTags: readonly CustomTag[] = Object.freeze([]);
+const emptyTags: readonly CustomTag[] = /*#__PURE__*/ Object.freeze([]);
 
 export function checkedTags(tags?: readonly CustomTag[]): readonly CustomTag[] {
   if (tags === undefined) return emptyTags;

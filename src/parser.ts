@@ -914,7 +914,7 @@ interface Location {
   bytes: Uint8Array;
 }
 
-const nodeSources = new WeakMap<
+const nodeSources = /*#__PURE__*/ new WeakMap<
   object,
   () => { loc: Location; comments: readonly SourceRange[] }
 >();
