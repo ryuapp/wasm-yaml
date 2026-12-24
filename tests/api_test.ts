@@ -68,6 +68,74 @@ test("default object mapping, optional nested Map and exact bigint values", () =
   expect(() => yaml.parse("1: a\n'1': b")).toThrow(/collide/);
 });
 
+test("repeated plain keys compare the full UTF-8 spelling before reuse", () => {
+  const padding = "#".repeat(16384);
+  const source = `${padding}
+first: {abcd松x: 1, abcd雪x: 2, abcd雪yx: 3}
+second: {abcd雪yx: 4, abcd松x: 5, abcd雪x: 6}
+`;
+  const expected = {
+    first: { abcd松x: 1, abcd雪x: 2, abcd雪yx: 3 },
+    second: { abcd雪yx: 4, abcd松x: 5, abcd雪x: 6 },
+  };
+  expect(parse(source)).toStrictEqual(expected);
+  expect(parse(new TextEncoder().encode(source))).toStrictEqual(expected);
+  // Different lengths can also share a cache slot.
+  expect(parse(`${padding}\nex: 1\naaq: 2`)).toStrictEqual({ ex: 1, aaq: 2 });
+  expect(() => parse(`${source}first: 0`)).toThrow(/Duplicate/);
+});
+
+test("short sequences preserve anchor identity and decimal rounding", () => {
+  const cycle = parse("&a [*a]");
+  expect(Array.isArray(cycle) && cycle[0]).toBe(cycle);
+  const numbers = [
+    "-0.0",
+    "0.125",
+    "-.25",
+    "1.",
+    "0.12345678901234",
+    "123456789012345.6",
+    "1.2e-34",
+    "1e+20",
+    "+1.5",
+  ];
+  const input = numbers.map((number) => `- [${number}, [${number}]]`).join("\n");
+  expect(parse(input)).toStrictEqual(numbers.map((n) => [Number(n), [Number(n)]]));
+});
+
+test("record sequences preserve values and aliases across changes in shape", () => {
+  const rows = parse(`
+- {id: 1, name: &name one, tags: [a, b]}
+- {id: 2, name: *name, tags: [c, d]}
+- {id: 3, name: three}
+- {name: four, id: 4, active: true}
+`);
+  expect(rows).toStrictEqual([
+    { id: 1, name: "one", tags: ["a", "b"] },
+    { id: 2, name: "one", tags: ["c", "d"] },
+    { id: 3, name: "three" },
+    { name: "four", id: 4, active: true },
+  ]);
+  expect(parse("[{a: 1}, {a: 2, b: 3}, null]")).toStrictEqual([{ a: 1 }, { a: 2, b: 3 }, null]);
+  expect(parse("[{a: 1}, {b: 2}, null]")).toStrictEqual([{ a: 1 }, { b: 2 }, null]);
+  expect(parse("[{a: 1}, {'a': 2}, null]")).toStrictEqual([{ a: 1 }, { a: 2 }, null]);
+  expect(parse("[{'a': 1}, {a: 2}, null]")).toStrictEqual([{ a: 1 }, { a: 2 }, null]);
+  expect(parse("[{__proto__: x}, {__proto__: y}, null]")).toStrictEqual([
+    { ["__proto__"]: "x" },
+    { ["__proto__"]: "y" },
+    null,
+  ]);
+  expect(parse("[{a: &v 1, b: 2}, {a: *v, c: 3}, null]", { maxAliasCount: 1 })).toStrictEqual([
+    { a: 1, b: 2 },
+    { a: 1, c: 3 },
+    null,
+  ]);
+  expect(parse("[{}, {}, false]")).toStrictEqual([{}, {}, false]);
+  expect(parse("[{a: 1}, {a: 2}]", { integers: "bigint" })).toStrictEqual([{ a: 1n }, { a: 2n }]);
+  expect(() => parse("[{a: 1}, {a: 2, a: 3}]")).toThrow(/Duplicate/);
+  expect(() => parse("[{a: 1, b: 2}, {a: 2, a: 3}]")).toThrow(/Duplicate/);
+});
+
 test("duplicate keys compare resolved YAML values, including collection keys", () => {
   using yaml = new YAML();
   expect(() => yaml.parse("11: a\n0xB: b")).toThrow(/Duplicate/);

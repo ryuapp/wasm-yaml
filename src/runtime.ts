@@ -24,6 +24,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const recordSize = 28;
 export const singleLineString = 13;
+const plainStringRecord = (singleLineString << 8) | 1;
 // Tag-wrapper byte 1, in the same order as $tag-names in parser.wat.
 const builtinNames = [
   "",
@@ -658,6 +659,7 @@ export function createStringOffset(buffer: ArrayBuffer, offsets: number) {
     const preceding = index.getUint32(block, true);
     // Count only the correction bits strictly before the position in this block.
     let mask = index.getUint32(block + 4, true) & ((1 << (pos & 31)) - 1);
+    if (!mask) return pos - preceding;
     mask -= (mask >>> 1) & 0x55555555;
     mask = (mask & 0x33333333) + ((mask >>> 2) & 0x33333333);
     const count = Math.imul((mask + (mask >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
@@ -889,6 +891,33 @@ export function materialize(
   const anchored = new Map<number, unknown>();
   const taggedScalars: { type: string; content: string; descriptor: number }[] = [];
   const arena = new DataView(input.buffer, input.byteOffset);
+  // Keep repeated plain keys local to this scan. Small inputs rarely amortize
+  // the table, and a selected subtree may contain only a single scalar.
+  const keyRecords = !selection && input.length >= 16384 ? new Uint32Array(512) : undefined;
+  const keyStrings: string[] = [];
+
+  function plainKey(id: number) {
+    const start = read(id, 4);
+    const end = read(id, 8);
+    if (!keyRecords) return text(start, end);
+    const length = end - start;
+    const slot = (length * 131 + input[start] * 31 + input[end - 1]) & (keyRecords.length - 1);
+    const previous = keyRecords[slot];
+    if (previous) {
+      // The hash only selects a candidate. Compare all bytes before reusing it.
+      const prior = read(previous, 4);
+      if (read(previous, 8) - prior === length) {
+        let i = 0;
+        while (i + 4 <= length && arena.getUint32(prior + i) === arena.getUint32(start + i)) i += 4;
+        while (i < length && input[prior + i] === input[start + i]) i++;
+        if (i === length) return keyStrings[slot];
+      }
+    }
+    const key = text(start, end);
+    keyRecords[slot] = id;
+    keyStrings[slot] = key;
+    return key;
+  }
   const signatures: number[] = [];
   const interned = stream?.interned ?? new Map<string, number>();
   const aliasCounts: number[] = [];
@@ -1438,7 +1467,10 @@ export function materialize(
         node = next(node);
         continue;
       }
-      const key = value(keyId, stringKeys, prefix);
+      const key =
+        !customTags.length && read(keyId) === plainStringRecord
+          ? plainKey(keyId)
+          : value(keyId, stringKeys, prefix);
       if (customKeys) {
         const identity = mapKey!(key);
         if (customKeys.has(identity)) fail(keyId, "Duplicate YAML mapping key");
@@ -1497,8 +1529,10 @@ export function materialize(
       }
       explicitKeys?.add(property);
       const resolved = value(node, false, prefix);
-      if (object) setProperty(object, objectKey, resolved);
-      else if (entries) entries.set(property, resolved);
+      if (object) {
+        if (objectKey === "__proto__") setProperty(object, objectKey, resolved);
+        else object[objectKey] = resolved;
+      } else if (entries) entries.set(property, resolved);
       else {
         if (resolved !== null) fail(node, "YAML set values must be null");
         members!.add(property);
@@ -1510,13 +1544,87 @@ export function materialize(
     return mapping;
   }
 
+  // Reuse the validated keys of the first mapping in a sequence. Verify the
+  // entire row before resolving values so a mismatch never visits an alias twice.
+  function readRecordRows(first: number, list: unknown[], prefix: string | undefined) {
+    const keys: string[] = [];
+    for (let key = child(first); key; key = next(next(key))) {
+      if (read(key) !== plainStringRecord) return first;
+      keys.push(text(read(key, 4), read(key, 8)));
+    }
+    list.push(value(first, false, prefix));
+    const slots: number[] = [];
+    let row = next(first);
+    while (row && read(row) === 5) {
+      let key = child(row);
+      for (let i = 0; i < keys.length; i++) {
+        if (!key || read(key) !== plainStringRecord || text(read(key, 4), read(key, 8)) !== keys[i])
+          return row;
+        const slot = next(key);
+        slots[i] = slot;
+        key = next(slot);
+      }
+      if (key) return row;
+      const object = {};
+      for (let i = 0; i < keys.length; i++)
+        setProperty(object, keys[i], value(slots[i], false, prefix));
+      list.push(object);
+      row = next(row);
+    }
+    return row;
+  }
+
   function sequenceValue(id: number, anchor: number, prefix: string | undefined) {
+    let node = child(id);
+    // Short sequences need no spare capacity. Anchors and selections must publish
+    // the array before resolving any child, even for single-element cycles.
+    if (node && !anchor && !selectedCollections) {
+      const second = next(node);
+      if (!second) return [value(node, false, prefix)];
+      if (!next(second)) return [value(node, false, prefix), value(second, false, prefix)];
+    }
     const list: unknown[] = [];
     selectedCollections?.set(id, list);
     // Publish anchored collections before traversing their members so aliases can form cycles.
     if (anchor) anchored.set(anchor, list);
-    for (let node = child(id); node; node = next(node)) list.push(value(node, false, prefix));
+    if (
+      node &&
+      read(node) === 5 &&
+      next(node) &&
+      read(next(node)) === 5 &&
+      !useMap &&
+      !merge &&
+      !mapKey &&
+      !customTags.length &&
+      !selectedCollections
+    )
+      node = readRecordRows(node, list, prefix);
+    for (; node; node = next(node)) list.push(value(node, false, prefix));
     return list;
+  }
+
+  function decimalValue(start: number, end: number) {
+    // With at most 15 digits both operands are exact integers. Only the final
+    // division rounds. Leave exponents and longer decimals to Number.
+    const negative = input[start] === 45;
+    const first = negative ? start + 1 : start;
+    if (end - first <= 16) {
+      let digits = 0;
+      let scale = 1;
+      let point = false;
+      for (let i = first; i < end; i++) {
+        const byte = input[i];
+        if (byte === 46) {
+          point = true;
+          continue;
+        }
+        if (byte < 48 || byte > 57) return Number(text(start, end));
+        digits = digits * 10 + (byte - 48);
+        if (point) scale *= 10;
+      }
+      return (negative ? -digits : digits) / scale;
+    }
+    return Number(text(start, end));
   }
 
   function value(
@@ -1529,11 +1637,21 @@ export function materialize(
     const type = records.getUint32(at, true);
     if (!customTags.length) {
       // Match the full record word to exclude cooked text and property wrappers.
-      if (type === ((singleLineString << 8) | 1))
+      if (type === plainStringRecord)
         return text(records.getUint32(at + 4, true), records.getUint32(at + 8, true));
       if (type === 2 || type === 3)
         return text(records.getUint32(at + 4, true) + 1, records.getUint32(at + 8, true) - 1);
       if (!forceString && !selectedCollections) {
+        // Plain scalar codes match plainValue. Only inline payloads reach these cases.
+        if (type === ((5 << 8) | 1)) {
+          const number =
+            records.getInt32(at + 20, true) * 0x100000000 + records.getUint32(at + 12, true);
+          return intAsBigInt ? BigInt(number) : number;
+        }
+        if (type === ((6 << 8) | 1))
+          return decimalValue(records.getUint32(at + 4, true), records.getUint32(at + 8, true));
+        if (type === ((3 << 8) | 1)) return false;
+        if (type === ((4 << 8) | 1)) return true;
         if (type === 5) return mappingValue(raw, 0, inheritedPrefix, forceMap, false);
         if (type === 4) return sequenceValue(raw, 0, inheritedPrefix);
       }
